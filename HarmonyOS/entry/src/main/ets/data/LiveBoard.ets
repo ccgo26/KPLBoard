@@ -1096,7 +1096,7 @@ function collectStages(items: MatchItem[]): StageCount[] {
 }
 
 /* ==================== 本地持久化缓存 ====================
- * 页面以本地数据为展示源：联网拉取成功 → 同步写入 cacheDir；
+ * 页面以本地数据为展示源：联网拉取成功 → 异步写入 cacheDir；
  * 下次进入页面 / 网络失败 → 先读本地缓存渲染并标记数据时间，
  * 再由页面轮询在后台继续尝试联网刷新。 */
 
@@ -1152,20 +1152,23 @@ export class LiveBoard {
     return `${LiveBoard.ctx?.cacheDir ?? ''}/liveboard_${eventId}.json`;
   }
 
-  /** 联网成功后同步落盘（失败静默，不影响主流程） */
-  private static saveCache(eventId: number, rec: EventRec): void {
+  /** 联网成功后异步落盘（失败静默，不影响主流程） */
+  private static async saveCache(eventId: number, rec: EventRec): Promise<void> {
     if (LiveBoard.ctx === null || rec.matches.length === 0) {
       return;
     }
     try {
       const payload: CachePayload = { updatedAt: rec.updatedAt, matches: rec.matches };
-      const text = JSON.stringify(payload);
-      const f = fs.openSync(
+      const text: string = JSON.stringify(payload);
+      const f: fs.File = await fs.open(
         LiveBoard.cachePath(eventId),
         fs.OpenMode.READ_WRITE | fs.OpenMode.CREATE | fs.OpenMode.TRUNC
       );
-      fs.writeSync(f.fd, text);
-      fs.closeSync(f);
+      try {
+        await fs.write(f.fd, text);
+      } finally {
+        await fs.close(f);
+      }
     } catch (e) {
       /* 缓存写失败不影响功能 */
     }
@@ -1298,7 +1301,7 @@ export class LiveBoard {
           rec.updatedAt = Date.now();
           rec.error = '';
           rec.lastOk = true;
-          LiveBoard.saveCache(ev.id, rec); // 拉取成功 → 同步写本地缓存
+          await LiveBoard.saveCache(ev.id, rec);
         } else {
           rec.lastOk = false;
           if (rec.matches.length === 0) {
