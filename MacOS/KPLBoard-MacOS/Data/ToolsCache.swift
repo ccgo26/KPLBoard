@@ -64,11 +64,17 @@ enum ToolsCache {
         return nil
     }
 
-    /// 版本公告专用缓存读取（对齐 patch-sources.js 的 cacheGet）：
-    /// 可写目录受 TTL，**种子不判 TTL** —— 离线环境下宁可展示旧数据，也不留空面板。
+    /// 版本公告专用缓存读取：可写目录受 TTL；种子目录只用于「离线兜底」，不再无条件命中。
+    ///
+    /// 旧行为（对齐桌面版 cacheGet）：种子**不判 TTL** → 任何「联网刚抓到的」
+    /// 公告都不可能覆盖安装包里那份 10 月 7 日的快照 —— 可写目录还没写过时，
+    /// 读到的永远是种子里的 9 月公告，页面「同步于」却显示当前时间，看起来像刚同步过。
+    /// 改为：种子只在可写目录过期/缺失 **且 调用方要求兜底** 时由 `getAny` 提供；
+    /// 受 TTL 的读取（`getForPatch`）两份都要过 TTL，让「过期 → 联网」这条链恢复。
     static func getForPatch(_ name: String, ttlMs: TimeInterval?) -> Any? {
         if let hit = read(writeDir, name), fresh(writeDir, name, ttlMs: ttlMs) { return hit }
-        return read(seedDir, name)
+        if let seed = read(seedDir, name), fresh(seedDir, name, ttlMs: ttlMs) { return seed }
+        return nil
     }
 
     /// 忽略 TTL 的读取：上游不可用时用它兜底，保证断网也能出内容

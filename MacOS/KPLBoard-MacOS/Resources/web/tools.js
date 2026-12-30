@@ -1908,7 +1908,7 @@ function paintPatch() {
     pageHead(
       '版本动态',
       '官网更新公告与英雄 / 装备 / 铭文调整',
-      `同步于 ${esc(syncAt)}${f.offline ? ' · 离线缓存' : ''}`
+      `${f.offline ? '离线缓存 · 更新于' : f.cached ? '本地缓存 · 更新于' : '同步于'} ${esc(syncAt)}`
     ) +
     `<div class="patch-wrap">
       ${patchHeroCard(f)}

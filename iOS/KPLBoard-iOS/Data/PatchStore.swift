@@ -318,7 +318,16 @@ actor PatchStore {
         }
         let url = "\(Self.listApi)?p0=\(Self.gameId)&p1=searchNewsKeywordsList&page=\(page)&pagesize=\(pageSize)" +
                   "&order=sIdxTime&r0=script&r1=KplNewsObj&source=web_pc"
-        let j = try await parseJsLiteral(getText(url))
+        let j: [String: Any]
+        do {
+            j = try await parseJsLiteral(getText(url))
+        } catch {
+            // 离线 / 上游不可用：回落安装包种子（不判 TTL），保证断网也能看旧公告
+            if let stale = ToolsCache.getAny(cacheName) as? [String: Any] {
+                var o = stale; o["cached"] = true; o["offline"] = true; return o
+            }
+            throw error
+        }
         let msg = j["msg"] as? [String: Any] ?? [:]
         let result = msg["result"] as? [Any] ?? []
         let items: [[String: Any]] = result.compactMap { x -> [String: Any]? in
@@ -371,7 +380,16 @@ actor PatchStore {
             var o = cached; o["cached"] = true; return o
         }
         let url = "\(Self.detailApi)?p0=\(Self.gameId)&source=web_pc&id=\(key)"
-        let j = try await parseJsLiteral(getText(url))
+        let j: [String: Any]
+        do {
+            j = try await parseJsLiteral(getText(url))
+        } catch {
+            // 离线兜底：用安装包种子里的旧公告正文
+            if let stale = ToolsCache.getAny(cacheName) as? [String: Any] {
+                var o = stale; o["cached"] = true; o["offline"] = true; return o
+            }
+            throw error
+        }
         let m = j["msg"] as? [String: Any] ?? [:]
         let title = ToolsUtil.str(m["sTitle"]).trimmingCharacters(in: .whitespaces)
         let content = ToolsUtil.str(m["sContent"])
@@ -457,11 +475,21 @@ actor PatchStore {
             counts[k] = (counts[k] ?? 0) + 1
         }
 
+        // 离线标记：列表本身来自离线兜底（newsList 里 offline=true）时不谎报「刚同步」，
+        // updatedAt 用数据自带的时间（种子文件里记录的那次抓取时刻），页面会显示
+        // 「同步于 <旧时间> · 离线缓存」，用户一眼知道这不是刚拉的。
+        let listOffline = (list["offline"] as? Bool) == true
+        // 列表来自缓存（含安装包种子）时，`updatedAt` 要报**数据本身的时间**而不是「现在」，
+        // 否则页面上的「同步于」永远显示当前时刻、看不出这份数据其实是几天前的。
+        let listCached = listOffline || ((list["cached"] as? Bool) == true)
+        let listStamp = ToolsUtil.int(list["updatedAt"])
+        let stamp: Int = (listCached && listStamp > 0) ? listStamp : Int(Date().timeIntervalSince1970 * 1000)
         return [
             "ok": true,
-            "updatedAt": Int(Date().timeIntervalSince1970 * 1000),
+            "updatedAt": stamp,
             "source": ["name": "王者荣耀官方网站", "url": Self.officialSite, "listApi": Self.listApi],
-            "offline": perNote.isEmpty ? false : perNote.allSatisfy { ($0["offline"] as? Bool) == true },
+            "offline": listOffline || (perNote.isEmpty ? false : perNote.allSatisfy { ($0["offline"] as? Bool) == true }),
+            "cached": listCached,
             "notes": perNote,
             "changes": ToolsUtil.stableSorted(latestKeys.compactMap { latest[$0] }) {
                 ToolsUtil.str($0["newsTime"]) > ToolsUtil.str($1["newsTime"])

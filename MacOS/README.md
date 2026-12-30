@@ -16,7 +16,7 @@
 |---|---|
 | Product / Target | `KPLBoard-MacOS` |
 | Bundle Identifier | `com.local.kplboard.macos`（可在 Xcode → Target → Signing & Capabilities 改） |
-| Version（`CFBundleShortVersionString`） | **1.5.1**（1.2.0 接入工具箱 / 版本公告；1.3.0 左侧导航统一为前端侧栏；1.3.1 两栏等高；1.4.0 接入 KPL 官方统计通道，补齐 2023+ 赛季梯度榜 / 选手榜；1.5.0 接入 2027KPL春季赛，同步 iOS 端 1.4.x 的稳定性修复与前端改动；1.5.1 修正赛程合并 / 统计口径 / 旧缓存污染） |
+| Version（`CFBundleShortVersionString`） | **1.5.2**（1.2.0 接入工具箱 / 版本公告；1.3.0 左侧导航统一为前端侧栏；1.3.1 两栏等高；1.4.0 接入 KPL 官方统计通道，补齐 2023+ 赛季梯度榜 / 选手榜；1.5.0 接入 2027KPL春季赛，同步 iOS 端 1.4.x 的稳定性修复与前端改动；1.5.1 修正赛程合并 / 统计口径 / 旧缓存污染；1.5.2 修正版本动态被种子缓存遮挡、刷新后数据不更新） |
 | Build（`CFBundleVersion`） | `1` |
 | 最低系统版本 | **macOS 13.0 Ventura**（`MACOSX_DEPLOYMENT_TARGET = 13.0`，`NavigationStack` 与 `WKWebView` 同代 API 的门槛） |
 | SDK / 平台 | `SDKROOT = macosx`，`SUPPORTED_PLATFORMS = macosx` |
@@ -84,7 +84,7 @@ KPLBoard-MacOS/
 | 项 | iPad 版 | macOS 版 | 原因 |
 |---|---|---|---|
 | SDK / 部署目标 | `SDKROOT = iphoneos`，`IPHONEOS_DEPLOYMENT_TARGET = 16.0` | `SDKROOT = macosx`，`MACOSX_DEPLOYMENT_TARGET = 13.0` | 平台切换；13.0 是 `NavigationStack` 的 macOS 门槛 |
-| 版本号 | `MARKETING_VERSION = 1.0.0` | **`MARKETING_VERSION = 1.5.1`** | 需求指定 |
+| 版本号 | `MARKETING_VERSION = 1.0.0` | **`MARKETING_VERSION = 1.5.2`** | 需求指定 |
 | Bundle ID | `com.local.kplboard.ipad` | `com.local.kplboard.macos` | 与 iPad 版共存，不冲突 |
 | 架构 | 写死 `ARCHS = arm64` | 去掉 `ARCHS`，走标准架构（arm64 + x86_64） | macOS 需同时支持 Apple 芯片与 Intel |
 | Info.plist | `LSRequiresIPhoneOS` / `UIDeviceFamily` / `UISupportedInterfaceOrientations` / `UIApplicationSceneManifest` / `UILaunchScreen` / `UIRequiredDeviceCapabilities` | 全部移除 | 这些键在 macOS 上无意义 |
@@ -407,3 +407,25 @@ macOS 版此前停留在 10 月中旬的快照，与 iOS 端拉开一批修复�
 
 另外：`BoardStore` 的赛季磁盘缓存加了格式版本（`"v": 2`），旧缓存（缺 v 字段）启动即忽略并按新逻辑重抓一次 ——
 否则归档赛事 TTL 一年，修好的数据永远刷不出来。`KPL_EVENTS_FILE` 环境变量现在也对 BoardStore 生效（便于命令行验证）。
+
+
+### 8.5 1.5.2 修正：版本动态一直显示 9 月公告
+
+现象：点「立即同步」后页头「同步于」变成当前时间，但公告列表还是 9 月 29 日那批。
+
+根因：`ToolsCache.getForPatch` 的语义是「可写目录受 TTL，**种子不判 TTL**」——
+只要可写目录还没写过 `patch-list-1-30.json`，就会永远命中安装包里的 10 月 7 日快照，
+`PatchStore.newsList()` 直接 `return cached`，**根本不联网**。
+而 `feed()` 的 `updatedAt` 取的是 `Date()`，于是页面显示「刚同步」，数据却是两个月前的。
+
+修法：
+- `getForPatch` 的可写目录与种子目录**都过 TTL**（30 分钟）；过期即联网。
+- `newsList` / `newsDetail` 网络失败时用 `ToolsCache.getAny` 回落种子（离线仍可看），并带 `offline: true`。
+- `feed()` 的 `updatedAt`：列表来自缓存 / 离线兜底时，报**数据自带的时间**而不是当前时刻；
+  并透传 `cached` / `offline` 两个标记。
+- 前端版本动态页头按标记显示「本地缓存 · 更新于 …」/「离线缓存 · 更新于 …」/「同步于 …」。
+- 安装包内的 `patch-list-1-30.json` 与 8 个 `patch-detail-*.json` 种子同步刷新到 12 月的最新公告
+  （保留旧种子，作历史兜底）。
+
+实测：清掉可写缓存后首次打开 → 「最近公告 2026-12-29」、8 条公告 / 11 条调整明细，
+页头如实显示「本地缓存 · 更新于 2026/12/30 17:36:47」；TTL 过期后自动联网刷新。
