@@ -246,6 +246,13 @@ extension Dictionary where Key == String {
         if let d = self[k] as? Double { return Int(d) }
         return 0
     }
+    /// Unix 秒取值：官方源的时间戳是字符串（"1790920800"），其他源可能是数字，
+    /// 两种情况都要能读。取不到 / 解析失败返回 0。
+    func epoch(_ k: String) -> Int {
+        if let n = self[k] as? NSNumber { return n.intValue }
+        if let s = self[k] as? String { return Int(s.trimmingCharacters(in: .whitespaces)) ?? 0 }
+        return 0
+    }
     func str(_ k: String) -> String {
         if let s = self[k] as? String { return s }
         if let n = self[k] as? NSNumber { return String(n.intValue) }

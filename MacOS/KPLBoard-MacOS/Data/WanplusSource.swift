@@ -96,16 +96,41 @@ enum WanplusSource {
     }
 
     static func fetchLiveEvent(_ ev: KBEvent) async throws -> [KBMatch] {
+        // 按周并发请求：整季 16 周串行 + 每轮 200ms 节流要 5~6s，首屏会长时间停在
+        // 「连接中…」。并发抓取（上限 6 路）把耗时压到 ~0.6s，结果合并后再统一排序。
+        let weeks = weekStarts(of: ev)
+        var fetched: [[String: Any]] = []
+        var idx = 0
+        let limit = 6
+        while idx < weeks.count {
+            let slice = Array(weeks[idx..<min(idx + limit, weeks.count)])
+            let got = await withTaskGroup(of: [String: Any]?.self) { group -> [[String: Any]] in
+                for ws in slice {
+                    group.addTask { try? await fetchWeek(eventId: ev.id, weekStartSec: ws) }
+                }
+                var acc: [[String: Any]] = []
+                for await w in group { if let w { acc.append(w) } }
+                return acc
+            }
+            fetched.append(contentsOf: got)
+            idx += limit
+        }
         var map: [String: KBMatch] = [:]
-        for ws in weekStarts(of: ev) {
-            let week = try await fetchWeek(eventId: ev.id, weekStartSec: ws)
+        for week in fetched {
             for m in parseWeek(week) {
                 let key = m.id.isEmpty ? "\(m.date)-\(m.time)-\(m.a.name)-\(m.b.name)" : m.id
                 map[key] = m
             }
-            try? await Task.sleep(nanoseconds: 200_000_000) // 与 server.js 一致的 200ms 节流
         }
-        return Array(map.values)
+        // 字典遍历顺序不保证：同一日期同一时间（典型 19:00 双赛场并行）的两场
+        // 会随机互换，表现为「刷新后比赛顺序跳动」。这里先做确定性排序，
+        // 再交给 sortMatches 统一排（它已带 id 兜底 tie-breaker）。
+        var out = Array(map.values)
+        out.sort { x, y in
+            if x.id != y.id { return x.id < y.id }
+            return "\(x.a.name)-\(x.b.name)" < "\(y.a.name)-\(y.b.name)"
+        }
+        return out
     }
 
     // MARK: - archive 通道（HTML 解析）
@@ -228,9 +253,13 @@ enum WanplusSource {
     // MARK: - 排序与 BO 推断
 
     static func sortMatches(_ list: inout [KBMatch]) {
-        list.sort { x, y in
+        // Swift 的 sort 不保证稳定，且同 date 同 time（双赛场并行）需要确定性顺序。
+        // 用 ToolsUtil.stableSorted：比较相等时按原索引保序；再用 id 做最终
+        // tie-breaker，彻底消除「刷新后列表顺序跳动」。
+        list = ToolsUtil.stableSorted(list) { x, y in
             if x.date != y.date { return x.date < y.date }
-            return (x.time) < (y.time)
+            if x.time != y.time { return x.time < y.time }
+            return x.id < y.id
         }
     }
 

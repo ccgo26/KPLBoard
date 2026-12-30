@@ -15,6 +15,7 @@ enum ImgProxy {
         ("pvp.qq.com", "https://pvp.qq.com/"),
         ("game-1255653016.file.myqcloud.com", "https://pvp.qq.com/"),
         ("static.wanplus.cn", "https://wanplus.cn/"),
+        ("smhtv-pic.tga.qq.com", "https://kpl.qq.com/"),
     ]
 
     /// 装备图标备用路径：老库 itemimg 缺图 → 新库 itemimgo

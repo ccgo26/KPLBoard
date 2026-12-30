@@ -1,5 +1,6 @@
 import Foundation
 import WebKit
+import os
 
 /// 自定义 scheme 处理器：把本地前端资源与 Swift 数据层拼成一个「同源站点」。
 ///
@@ -11,12 +12,6 @@ final class KPLSchemeHandler: NSObject, WKURLSchemeHandler {
 
     static let scheme = "kplboard"
     static let host = "app"
-
-    /// 已发起、尚未结束的任务。页面切换/请求取消时 WebKit 会先调 `stop`，
-    /// 之后任何 `didReceive` / `didFinish` 都会抛 NSInternalInconsistencyException
-    /// （"This task has already been stopped"）导致整个 App 崩溃。
-    /// API 与图片代理都是异步返回的，所以完成前必须查这张表确认任务还活着。
-    private let tracker = TaskTracker()
 
     /// 本地前端根目录（Xcode 中以 folder reference 引入的 web/）
     private var webRoot: URL? {
@@ -45,7 +40,11 @@ final class KPLSchemeHandler: NSObject, WKURLSchemeHandler {
             return
         }
         let path = url.path
-        tracker.begin(urlSchemeTask)
+        // task 存活标识：直接用 ObjectIdentifier，不经过实例方法——
+        // WKURLSchemeHandler 协议是 @MainActor 隔离的，而 start/stop 之外的
+        // 辅助方法若被推断为 nonisolated，会触发
+        // "Call to main actor-isolated instance method in a synchronous nonisolated context"。
+        let key = ObjectIdentifier(urlSchemeTask)
 
         // 静态资源
         if !path.hasPrefix("/api/") {
@@ -70,48 +69,82 @@ final class KPLSchemeHandler: NSObject, WKURLSchemeHandler {
 
         // 图片代理单独走一条路：它返回的是二进制图片而不是 JSON，
         // 且要带 X-Img-Cache / X-Img-Fallback 等自定义头，不能在 handleAPI 里统一处理。
+        // isAlive 用**同步**闭包：ImgProxy.serve 把「检查存活 + task 回调」放进
+        // 同一次 MainActor.run 里原子执行（此前 async 检查会把两者拆到两次线程
+        // 投递，stop 可恰好插进中间，导致 "This task has already been stopped" 崩溃）。
         if path == "/api/tools/img" {
             Task { [weak self] in
-                guard let self else { return }
                 await ImgProxy.serve(urlSchemeTask, url: url, query: url.query) { [weak self] in
-                    self?.tracker.isAlive(urlSchemeTask) ?? false
+                    self?.isTaskAliveSync(key) ?? false
                 }
-                // serve() 无论走 200 / 404 / 403 哪条路都会调用 finish → isAlive 检查后回包。
-                // 这里统一摘除登记，否则 TaskTracker.alive 集合只增不减（每张图泄漏一条）。
-                self.tracker.end(urlSchemeTask)
             }
             return
         }
 
         // API：异步组装后返回
+        // X-KPL-Force：前端 KPLStore 的强制刷新（手动点刷新 / 立即同步）带此头，
+        // 数据层据此绕过各自的 TTL 直接重打上游——比赛刚打完时用户点刷新
+        // 必须立刻看到最终比分，而不是 20s 轮询周期内的旧数据。
+        let force = urlSchemeTask.request.value(forHTTPHeaderField: "X-KPL-Force") == "1"
         Task { [weak self] in
-            let data = await Self.handleAPI(path: path, query: url.query ?? "")
-            self?.respondGuarded(urlSchemeTask, url: url, data: data, mime: "application/json; charset=utf-8")
+            let data = await Self.handleAPI(path: path, query: url.query ?? "", force: force)
+            guard await self?.isTaskAlive(key) ?? false else { return }
+            self?.respond(urlSchemeTask, url: url, data: data, mime: "application/json; charset=utf-8")
         }
     }
 
     func webView(_ webView: WKWebView, stop urlSchemeTask: WKURLSchemeTask) {
-        // 页面切换/取消时回调：登记为已停止，异步回调前会据此跳过，避免崩溃。
-        tracker.stop(urlSchemeTask)
+        // 记录已停止的 task：页面切换 / 重载 / 取消时 WebKit 会调这里，
+        // 此后任何 didReceive / didFinish 都会抛 NSInternalInconsistencyException
+        // （"This task has already been stopped"）崩溃。start 里的异步回调在
+        // await 之后必须先用 isTaskAlive 确认，否则慢请求返回时必崩。
+        //
+        // 必须同步写入：若这里用 Task 异步插入，插入可能晚于回调里的
+        // isAlive 检查，崩溃照样发生。
+        _ = stoppedTasks.withLock { $0.insert(ObjectIdentifier(urlSchemeTask)) }
     }
 
-    /// 静态资源响应（同步，发生在 start 内，stop 尚不可能触发）。
+    // MARK: - task 存活追踪
+
+    /// 已停止 task 的标识集合，用 OSAllocatedUnfairLock 保护。
+    /// 不能用 NSLock：它的 lock()/unlock() 在 Swift 6 并发检查下禁止从
+    /// async 上下文调用（"Instance method 'lock' is unavailable from
+    /// asynchronous contexts"）；OSAllocatedUnfairLock 的 withLock 是
+    /// 官方提供的 async-safe 作用域锁，同步（stop）与异步（isTaskAlive）
+    /// 两侧都能安全调用。
+    /// 锁只在插入/查询的极短临界区内持有，不会阻塞网络等待。
+    private let stoppedTasks = OSAllocatedUnfairLock<Set<ObjectIdentifier>>(initialState: [])
+
+    /// 异步路径使用（API 响应回调，其 Task 继承 start 的 @MainActor 隔离，
+    /// 与 stop 同线程，检查与响应之间无挂起点，天然无竞态）。
+    private func isTaskAlive(_ key: ObjectIdentifier) async -> Bool {
+        stoppedTasks.withLock { !$0.contains(key) }
+    }
+
+    /// **同步**读取：供 ImgProxy 的闭包在 MainActor.run 里直接调用——
+    /// 检查与 task 回调必须在同一次主线程投递里完成（见 start 里的注释）。
+    /// OSAllocatedUnfairLock 的 withLock 是同步安全的，只是不能跨 await 持有。
+    private func isTaskAliveSync(_ key: ObjectIdentifier) -> Bool {
+        stoppedTasks.withLock { !$0.contains(key) }
+    }
+
+    /// 重置存活记录（页面重新加载时调用）。
+    /// 因为旧 task 对象已随上次加载释放，其 ObjectIdentifier 不可能再出现，
+    /// 留着只会让 stopped 集合无意义地增长——每次加载清空一次即可。
+    /// 注意：只应在「所有旧 task 都已被 stop」之后（如新页面 didFinish）调用，
+    /// 否则会误清掉仍在进行中的记录。
+    func resetStopped() {
+        stoppedTasks.withLock { $0.removeAll(keepingCapacity: true) }
+    }
+
+    /// 处理器销毁时清空记录，打破对已停止 task 的无意义强引用
+    ///（ObjectIdentifier 只是地址值，Set 本身不持对象，但集合随处理器释放一并清掉更干净）。
+    deinit {
+        stoppedTasks.withLock { $0.removeAll(keepingCapacity: true) }
+    }
+
     private func respond(_ task: WKURLSchemeTask, url: URL, data: Data, mime: String) {
-        // 静态资源在 start 内同步回包，stop 不可能先于它触发；仍走 tracker 收尾，保持统一。
-        guard tracker.isAlive(task) else { return }
-        respondData(task, url: url, data: data, mime: mime)
-        tracker.end(task)
-    }
-
-    /// 异步路径（API / 图片代理）回包前检查任务是否还活着。
-    private func respondGuarded(_ task: WKURLSchemeTask, url: URL, data: Data, mime: String) {
-        guard tracker.isAlive(task) else { return }
-        respondData(task, url: url, data: data, mime: mime)
-        tracker.end(task)
-    }
-
-    private func respondData(_ task: WKURLSchemeTask, url: URL, data: Data, mime: String) {
-        // 乱码根因修复：macOS 的 WebKit 不认 mimeType 里内嵌的 "; charset=..."（会当成
+        // 乱码根因修复：WebKit 不认 mimeType 里内嵌的 "; charset=..."（会当成
         // 未知类型按 text/plain 显示源码），且 URLResponse 的 textEncodingName 为 nil 时
         // 中文不按 UTF-8 解码。改用 HTTPURLResponse + 标准 Content-Type 头（charset 放头里）。
         let resp = HTTPURLResponse(
@@ -127,7 +160,7 @@ final class KPLSchemeHandler: NSObject, WKURLSchemeHandler {
 
     // MARK: - API 路由
 
-    static func handleAPI(path: String, query: String) async -> Data {
+    static func handleAPI(path: String, query: String, force: Bool = false) async -> Data {
         var params: [String: String] = [:]
         for pair in query.split(separator: "&") {
             let kv = pair.split(separator: "=", maxSplits: 1)
@@ -135,23 +168,40 @@ final class KPLSchemeHandler: NSObject, WKURLSchemeHandler {
                 params[String(kv[0])] = String(kv[1]).removingPercentEncoding ?? String(kv[1])
             }
         }
+        // 双通道识别强制刷新：X-KPL-Force 头（start 里传入）或 URL 上的 _f=1
+        //（自定义 scheme 不保证保留 fetch 的自定义头，_f 是可靠通道；
+        //  KPLStore 的缓存键会剔除 _f，不影响命中）
+        let forced = force || params["_f"] == "1"
 
         let payload: [String: Any]
         do {
             switch path {
             case "/api/board":
-                payload = await BoardStore.shared.board(eventId: params["event"], stage: params["stage"])
+                payload = await BoardStore.shared.board(eventId: params["event"], stage: params["stage"],
+                                                        force: forced)
             case "/api/events":
                 payload = await BoardStore.shared.eventsPayload()
             case "/api/health":
                 payload = await BoardStore.shared.healthPayload()
             case "/api/refresh":
                 if let id = params["event"], let ev = await BoardStore.shared.event(by: id) {
-                    await BoardStore.shared.refresh(ev, wait: true)
+                    // archive 赛事是按阶段串行抓取的 HTML 解析（最坏几分钟），
+                    // 同步等待会把 scheme task 占死、页面刷新按钮长时间无响应；
+                    // 已结束赛事数据本身不变，后台刷新即可，立即返回最新 updatedAt。
+                    if ev.mode == "archive" {
+                        await BoardStore.shared.refresh(ev, wait: false)
+                        let rec = await BoardStore.shared.cachedRecord(of: ev.id)
+                        payload = ["ok": true, "updatedAt": Int((rec?.updatedAt ?? 0) * 1000),
+                                   "refreshing": true]
+                    } else {
+                        await BoardStore.shared.refresh(ev, wait: true)
+                        let rec = await BoardStore.shared.cachedRecord(of: ev.id)
+                        payload = ["ok": true, "updatedAt": Int((rec?.updatedAt ?? 0) * 1000)]
+                    }
                 } else {
                     await BoardStore.shared.refreshAll()
+                    payload = ["ok": true, "updatedAt": Int(Date().timeIntervalSince1970 * 1000)]
                 }
-                payload = ["ok": true, "updatedAt": Int(Date().timeIntervalSince1970 * 1000)]
 
             /* ---------- 工具箱：官方英雄 / 装备 / 铭文 / 皮肤库 + 玩加职业赛场统计 ---------- */
             case "/api/tools/heroes":
@@ -256,19 +306,24 @@ final class KPLSchemeHandler: NSObject, WKURLSchemeHandler {
 
     private static func patchPayload(_ params: [String: String]) async -> [String: Any] {
         let what = params["what"] ?? "feed"
+        // 前端「立即同步 / 页头刷新」会带 &_f=1（KPLStore 的缓存键会剔除它），
+        // 表示强制绕过内嵌缓存直打上游——否则 TTL 内 feed 返回与上次完全相同的
+        // JSON，前端 revalidate 判定无变化，公告与调整条目永远不更新。
+        let force = params["_f"] == "1" || params["force"] == "1"
         do {
             switch what {
             case "news":
                 return Self.spread(try await PatchStore.shared.newsList(
                     page: Int(params["page"] ?? "") ?? 1,
-                    pageSize: Int(params["pageSize"] ?? "") ?? 20))
+                    pageSize: Int(params["pageSize"] ?? "") ?? 20,
+                    force: force))
             case "detail":
                 guard let id = params["id"], !id.isEmpty else {
                     return ["ok": false, "error": "缺少公告 id"]
                 }
-                return Self.spread(try await PatchStore.shared.newsDetail(id))
+                return Self.spread(try await PatchStore.shared.newsDetail(id, force: force))
             case "changes":
-                return Self.spread(try await PatchStore.shared.changesByName())
+                return Self.spread(try await PatchStore.shared.changesByName(force: force))
             case "refresh":
                 guard params["force"] == "1" else {
                     return ["ok": false, "error": "需带 force=1"]
@@ -277,40 +332,11 @@ final class KPLSchemeHandler: NSObject, WKURLSchemeHandler {
             default:
                 return Self.spread(try await PatchStore.shared.feed(
                     limit: Int(params["limit"] ?? "") ?? 8,
-                    scan: Int(params["scan"] ?? "")))
+                    scan: Int(params["scan"] ?? ""),
+                    force: force))
             }
         } catch {
             return ["ok": false, "error": error.localizedDescription]
         }
-    }
-}
-
-/// 跟踪仍「活着」的 WKURLSchemeTask。begin → 异步回调前 isAlive 必须为真 → end/stop 收尾。
-/// 用身份比较（===）而非 ObjectIdentifier，避免对 ObjC 协议 existential 桥接产生新对象导致 identity 漂移。
-private final class TaskTracker: @unchecked Sendable {
-    private let lock = NSLock()
-    private var alive: Set<ObjectIdentifier> = []
-
-    func begin(_ task: WKURLSchemeTask) {
-        lock.lock(); defer { lock.unlock() }
-        alive.insert(ObjectIdentifier(task as AnyObject))
-    }
-
-    /// 是否仍存活：返回 false 表示已被 stop（或从未 begin），此时不得再回调。
-    func isAlive(_ task: WKURLSchemeTask) -> Bool {
-        lock.lock(); defer { lock.unlock() }
-        return alive.contains(ObjectIdentifier(task as AnyObject))
-    }
-
-    /// 正常回包完成后摘除（异步路径与静态路径共用）。
-    func end(_ task: WKURLSchemeTask) {
-        lock.lock(); defer { lock.unlock() }
-        alive.remove(ObjectIdentifier(task as AnyObject))
-    }
-
-    /// 页面切走/请求取消：登记为已停止，异步回调前的 isAlive 检查据此跳过，防崩溃。
-    func stop(_ task: WKURLSchemeTask) {
-        lock.lock(); defer { lock.unlock() }
-        alive.remove(ObjectIdentifier(task as AnyObject))
     }
 }

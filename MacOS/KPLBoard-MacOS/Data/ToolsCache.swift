@@ -21,8 +21,10 @@ enum ToolsCache {
         return Bundle.main.resourceURL?.appendingPathComponent("data/tools", isDirectory: true)
     }
 
-    /// 用户级可写缓存目录（`KPL_WRITE_DIR` 同理，供命令行验证覆盖）
-    static var writeDir: URL? {
+    /// 用户级可写缓存目录（`KPL_WRITE_DIR` 同理，供命令行验证覆盖）。
+    /// 改为**惰性初始化一次**：此前是计算属性，read/fresh/set/writable 每次
+    /// 访问都触发一次 createDirectory 系统调用。
+    static let writeDir: URL? = {
         if let p = ProcessInfo.processInfo.environment["KPL_WRITE_DIR"], !p.isEmpty {
             let dir = URL(fileURLWithPath: p, isDirectory: true)
             try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
@@ -32,7 +34,7 @@ enum ToolsCache {
         guard let dir = base?.appendingPathComponent("KPLBoard-MacOS/tools", isDirectory: true) else { return nil }
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         return dir
-    }
+    }()
 
     private static func read(_ dir: URL?, _ name: String) -> Any? {
         guard let dir else { return nil }
@@ -75,13 +77,16 @@ enum ToolsCache {
         return read(seedDir, name)
     }
 
-    /// 写入可写目录；未配置可写目录时静默失败（不污染程序目录）
+    /// 写入可写目录；未配置可写目录时静默失败（不污染程序目录）。
+    /// .atomic：先写临时文件再原子换名。双窗口 / 双击刷新会让两个 actor
+    /// 并发写同一缓存文件，非原子写入交错可能产出损坏 JSON（损坏后该缓存
+    /// 直到下次成功刷新前都不可用）。
     @discardableResult
     static func set(_ name: String, _ value: Any) -> Bool {
         guard let dir = writeDir else { return false }
         guard let data = try? JSONSerialization.data(withJSONObject: value) else { return false }
         do {
-            try data.write(to: dir.appendingPathComponent(name))
+            try data.write(to: dir.appendingPathComponent(name), options: .atomic)
             return true
         } catch {
             return false

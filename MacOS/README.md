@@ -16,7 +16,7 @@
 |---|---|
 | Product / Target | `KPLBoard-MacOS` |
 | Bundle Identifier | `com.local.kplboard.macos`（可在 Xcode → Target → Signing & Capabilities 改） |
-| Version（`CFBundleShortVersionString`） | **1.4.0**（1.2.0 接入工具箱 / 版本公告；1.3.0 左侧导航统一为前端侧栏；1.3.1 两栏等高；1.4.0 接入 KPL 官方统计通道，补齐 2023+ 赛季梯度榜 / 选手榜） |
+| Version（`CFBundleShortVersionString`） | **1.5.0**（1.2.0 接入工具箱 / 版本公告；1.3.0 左侧导航统一为前端侧栏；1.3.1 两栏等高；1.4.0 接入 KPL 官方统计通道，补齐 2023+ 赛季梯度榜 / 选手榜；1.5.0 接入 2027KPL春季赛，同步 iOS 端 1.4.x 的稳定性修复与前端改动） |
 | Build（`CFBundleVersion`） | `1` |
 | 最低系统版本 | **macOS 13.0 Ventura**（`MACOSX_DEPLOYMENT_TARGET = 13.0`，`NavigationStack` 与 `WKWebView` 同代 API 的门槛） |
 | SDK / 平台 | `SDKROOT = macosx`，`SUPPORTED_PLATFORMS = macosx` |
@@ -59,7 +59,7 @@ KPLBoard-MacOS/
     │   ├── ToolsStore.swift                     # ← 1.2.0：英雄 / 装备 / 铭文 / 皮肤 / 选手 / 战队 / 梯度
     │   └── PatchStore.swift                     # ← 1.2.0：官网更新公告与调整条目解析
     ├── Resources/
-    │   ├── events.json                          # 77 个赛季清单（2016–2026，原样复用）
+    │   ├── events.json                          # 78 个赛季清单（2016–2027，含 2027KPL春季赛 #1214）
     │   ├── data/tools/                          # ← 1.2.0：299 个种子 JSON（12 MB，断网兜底）
     │   └── web/                                 # 前端静态资源（folder reference，保留目录结构）
     │       ├── index.html  app.js  style.css  shell.css  theme.css  tools.css
@@ -84,7 +84,7 @@ KPLBoard-MacOS/
 | 项 | iPad 版 | macOS 版 | 原因 |
 |---|---|---|---|
 | SDK / 部署目标 | `SDKROOT = iphoneos`，`IPHONEOS_DEPLOYMENT_TARGET = 16.0` | `SDKROOT = macosx`，`MACOSX_DEPLOYMENT_TARGET = 13.0` | 平台切换；13.0 是 `NavigationStack` 的 macOS 门槛 |
-| 版本号 | `MARKETING_VERSION = 1.0.0` | **`MARKETING_VERSION = 1.4.0`** | 需求指定 |
+| 版本号 | `MARKETING_VERSION = 1.0.0` | **`MARKETING_VERSION = 1.5.0`** | 需求指定 |
 | Bundle ID | `com.local.kplboard.ipad` | `com.local.kplboard.macos` | 与 iPad 版共存，不冲突 |
 | 架构 | 写死 `ARCHS = arm64` | 去掉 `ARCHS`，走标准架构（arm64 + x86_64） | macOS 需同时支持 Apple 芯片与 Intel |
 | Info.plist | `LSRequiresIPhoneOS` / `UIDeviceFamily` / `UISupportedInterfaceOrientations` / `UIApplicationSceneManifest` / `UILaunchScreen` / `UIRequiredDeviceCapabilities` | 全部移除 | 这些键在 macOS 上无意义 |
@@ -214,6 +214,7 @@ KPLBoard-MacOS/
 - **工具箱与版本公告已接入（1.2.0）**：桌面版 `tools-sources.js` / `patch-sources.js` 已逐行移植为 Swift，前端 14 个文件零改动即可直接使用（详见第五章）。
 - **左侧导航唯一化（1.3.0）**：原生赛季侧栏移除，`Resources/web/` 的 `.sidebar`（KPL Agent 导航：比分看板 / 天梯榜 / 选手详情 / 装备 / 铭文 / 英雄详情 / 原画画廊 / 版本动态）成为唯一左侧栏，可由工具栏按钮或 ⌘⌥S 收起 / 展开，状态跨启动记忆。
 - **两栏等高（1.3.1）**：赛程日历列表吃满卡片高度，不再在卡片中部截断留白；左栏最后一张分组卡片反向兜底，两栏底边始终对齐（详见第三章 7.2）。
+- **2027KPL春季赛接入（1.5.0）**：`events.json` 新增 `1214`（2026-12-30 ~ 2027-04-03，常规赛第一轮 / 阶段 4148）；`KPLStatsSource.seasonMap` 增加 `1214 → KPL2027S1`；官方赛程 `getScheduleList?seasonid=KPL2027S1` 可一次取全季 45 场（玩加 live 通道开赛首周只返回 3 场），`BoardStore` 将官方赛程与玩加 live 合并（官方补全整季骨架、玩加补逐小局与实时状态）；队标域名 `smhtv-pic.tga.qq.com` 加入图片代理白名单。同时把玩加按周赛程抓取改为并发（首屏 5.8s → 0.6s），并同步 iOS 端 1.4.x 系列的数据层与前端修复（详见第八章）。
 
 ---
 
@@ -327,3 +328,68 @@ macOS 上虽可起本地 HTTP 服务，但用自定义 scheme 能零配置获得
 **Q：与已安装的 Electron 桌面版（`/Applications/KPLBoard.app`）冲突吗？**
 不冲突：Bundle ID 不同（`com.local.kplboard.macos`），缓存目录也独立。本版是原生重写外壳，
 本版在 iPad 版基础上**额外接入了工具箱与版本公告**，功能范围已与 Electron 桌面版对齐。
+
+---
+
+## 八、1.5.0 变更（2027KPL春季赛 + 同步 iOS 端修复）
+
+### 8.1 2027KPL春季赛接入
+
+| 文件 | 改动 |
+|---|---|
+| `Resources/events.json` | 头部新增 `1214`：`2027KPL春季赛`，2026-12-30 ~ 2027-04-03，`mode: live`，`stages: [常规赛第一轮(4148)]`；赛事总数 77 → 78（`index.html` 页脚同步「共 78 项赛事」） |
+| `Data/KPLStatsSource.swift` | `seasonMap` 增加 `1214 → KPL2027S1`（梯度榜 / 选手榜走官方统计通道） |
+| `Data/KPLOfficialSource.swift` | 新增 `fetchSeasonSchedule(seasonId:)` 与 `matches(fromSeason:)`：`getScheduleList` 带 `seasonid` 一次取全季（实测 2027S1 = 45 场），产出 `KBMatch`（官方队标 `smhtv-pic.tga.qq.com`、`stage_name`、`bo_total`、`schedule_status`） |
+| `Data/BoardStore.swift` | `performRefresh` 的 live 分支：玩加 live 抓完后，若该赛事有官方 seasonid，再取官方整季赛程并 `mergeSchedule` 合并——官方补全整季骨架（阶段名 / 时间 / BO / 队标 / 大比分），玩加保留逐小局 `legs` 与 `isover`/`live` 实时标志；官方没收录但玩加有的场次也保留 |
+| `Data/ImgProxy.swift` + `Resources/web/img.js` | 队标域名 `smhtv-pic.tga.qq.com` 加入白名单（`Referer: https://kpl.qq.com/`），队标可经代理正常显示 |
+| `Resources/data/tools/coverage.json` | 头部新增 `1214` 条目（离线兜底清单 77 → 78 项） |
+
+> **为什么要合并**：玩加 live 通道（`/ajax/schedule/list`）只返回**当周**场次，开赛首周实测只给出
+> 3 场（1/06、1/10、1/14），而赛程实际有 45 场、玩加的归档页（`/ajax/event/shedule/detail`）
+> 此刻已有全部 43 场。官方 `getScheduleList?seasonid=KPL2027S1` 一次即可拿全 45 场，
+> 因此以官方为骨架、玩加为补充，兼顾「整季完整」与「逐小局 + 实时状态」。
+
+### 8.2 性能：玩加按周抓取并发化
+
+`WanplusSource.fetchLiveEvent` 原按周串行 + 每轮 200ms 节流，整季 16 周要 **5.8s**，
+叠加首次实时通道最多 6s 的等待，首屏能停在「连接中…」十来秒。改为 6 路并发抓取、
+全部完成后合并排序，实测 **0.58s**（iOS 端同步同样改动）。
+
+### 8.3 同步 iOS 端 1.4.x 系列修复（数据层 + 前端）
+
+macOS 版此前停留在 10 月中旬的快照，与 iOS 端拉开一批修复；本次全部对齐（仅保留 macOS 专属差异）：
+
+**数据层**
+
+| 文件 | 对齐内容 |
+|---|---|
+| `Data/Net.swift` | 进程级共享 `URLSession`（带 URLCache，超时逐请求设置，`getJSON` 显式 `reloadIgnoringLocalCacheData`）；`postFormDetailed` 用完 `finishTasksAndInvalidate()` 防 session 泄漏；保留 macOS 的 `epoch()`（官方时间戳是字符串） |
+| `Data/BoardStore.swift` | 保留 macOS 的 `bootstrapped` / `ensureBootstrapped` 守卫、`KPLBoard-MacOS/data` 目录 + 旧目录迁移、`rtTTL` 秒口径；其余（手动刷新 `force`、失败冷却、玩加 10s 去重窗口、`cachedRecord`）与 iOS 一致 |
+| `Data/KPLOfficialSource.swift` | 进行中场次拉 `getScheduleDetail` 逐小局自纠大比分与状态（含赛点翻转） |
+| `Data/WanplusSource.swift` | `sortMatches` 改稳定排序 + id 兜底，`fetchLiveEvent` 确定性排序（消除刷新后顺序跳动） |
+| `Data/Aggregator.swift` | 逐小局推正比分后同步重判 status（到赛点即结束）；date/time 缺失时不靠时间推断（避免空日期被判 finished 进积分榜）；`placeholderTeams` 保留（macOS 原有更宽的占位名集合） |
+| `Data/Models.swift` | `isActive()` 用纯数字归一化（容忍 `2026/10/02` 之类写法） |
+| `Data/ImgProxy.swift` | 缓存加 48MB 字节上限（FIFO 逐出）、>8MB 不入缓存、字典 O(1) 命中；`serve` 的「查活 + 回包」放进同一次 `MainActor.run`（消除 stop 竞态崩溃） |
+| `Data/ToolsStore.swift` | 保留 macOS 原有 `hasContent` 空缓存拦截 + `ToolsCache.remove` + `invalidateMemoCaches`；同步 iOS 的 `teams` 去重、`numericString` 等 |
+| `Data/ToolsUtil.swift` | 百分数串（`"26.5%"`）解析、正则缓存按「pattern + 大小写」 |
+| `Data/ToolsCache.swift` | `.atomic` 写入、可写目录惰性初始化（保留 macOS 的 `KPLBoard-MacOS/tools` 路径与 `remove()`） |
+| `Data/PatchStore.swift` | `force` 透传（列表 / 详情 / feed / changesByName）、`newsDetail` 的 `htmlToBlocks` 只解析一次、`newsList` id 三级回退；保留 macOS 的 `dictCache = nil`（refresh 后重建实体字典） |
+
+**App 层**
+
+| 文件 | 对齐内容 |
+|---|---|
+| `App/KPLSchemeHandler.swift` | `X-KPL-Force` / `_f=1` 双通道识别强制刷新；task 存活追踪换成 `OSAllocatedUnfairLock` + `resetStopped()`；`/api/refresh` 对 archive 赛事后台刷新立即返回；**保留 macOS 的静态资源路径穿越防护** |
+| `App/BoardWebView.swift` | `refresh()` 按页面分流（工具页点页头刷新按钮、看板 `KPLBoardRefresh(true)`）；`didFinish` 调 `handler?.resetStopped()` |
+
+**前端（macOS 版 `Resources/web/`，以 macOS 既有修复为底 + 并入 iOS 新修复，剔除 iOS 专属类名/规则）**
+
+| 文件 | 主要变化 |
+|---|---|
+| `app.js` | 合并两端 `esc()`（含单引号）；`parseDateKey` 校验、`weekDiff` 防 NaN；`visibilitychange` 暂停/恢复轮询；`msAll` 空保护；保留 macOS 的 `renderTabs` 签名去重、`setLiveHTML` / 战绩榜滚动保持、`fails` 退避、`refreshQueued`、`showFatal`；移除已下线的 `#countdown` 定时刷新行 |
+| `store.js` | `SCHEMA=2`、`_f` 进 `VOLATILE`、`forcePath()`；**macOS 关键修复**：`fetchJson` 不加 `X-KPL-Force` 自定义头（自定义 scheme 下带自定头的 fetch 会卡在预检，表现首屏一直「连接中…」），强制刷新只走 `&_f=1` |
+| `shell.js` | 缓存条改悬浮小胶囊 + 收起/展开（8s 自动收起，状态变化重新展开）；`kpl:data` 改 trailing debounce；`KPLShell.tabs / setTabs` |
+| `tools.js` | 页头刷新按钮 + `headError`（替代 WKWebView 里不可见的 `alert()`）；`data-hscroll`；装备/铭文/英雄 id 统一按字符串比较；`lockBodyScroll`；`loadPatch(force)` 双层穿透缓存；`flatSkinsCache`、`CACHE_CLEAR.hero` 修复、`go()` 清防抖定时器；`PLAYER_SORTERS.rank` 等 `|| 0` 兜底；空值显示「—」；不含 iPhone「显示全部列」开关 |
+| `img.js` | `PROXY_HOSTS` 加 `smhtv-pic.tga.qq.com`；保留 macOS 的完整 `xesc` / 失败列表 200 上限 |
+| `style.css` / `tools.css` / `shell.css` | 并入两端共有的样式改动（时钟块、SVG 刷新图标、悬浮缓存条、`.head-right/.head-refresh`）；剔除 iOS 专属的 `body.kpl-phone / kpl-pad / --sab` 规则 |
+| `index.html` / `tools.html` | 保留 macOS 适配层 `mac.css` 与注释；缓存版本号统一 `?v=20261230a`；页脚 78 项赛事；不含 iOS 专属 meta |

@@ -138,6 +138,15 @@ actor BoardStore {
                 for i in matches.indices { matches[i].bo = bo }
             } else {
                 matches = try await WanplusSource.fetchLiveEvent(ev)
+                // 玩加 live 通道只返回「当周」场次（开赛首周仅 3 场），整季赛程缺失。
+                // 官方 getScheduleList 带 seasonid 可一次取全季（2027 春季赛 45 场）：
+                // 用官方补齐赛程骨架（阶段名 / 时间 / BO / 队标），玩加已有场次保留
+                // （它带逐小局 oneScore/twoScore 与 isover/live 标志）。
+                if let sid = KPLStatsSource.seasonId(of: ev.id),
+                   let official = try? await KPLOfficialSource.fetchSeasonSchedule(seasonId: sid),
+                   !official.isEmpty {
+                    matches = Self.mergeSchedule(official: official, wanplus: matches)
+                }
             }
             WanplusSource.sortMatches(&matches)
             if !matches.isEmpty {
@@ -157,6 +166,41 @@ actor BoardStore {
             store[ev.id] = rec
             lastFailAt[ev.id] = Date().timeIntervalSince1970
         }
+    }
+
+    /// 官方整季赛程 + 玩加 live 场次 → 合并后的赛程。
+    private static func mergeSchedule(official: [[String: Any]], wanplus: [KBMatch]) -> [KBMatch] {
+        var wpIndex: [String: KBMatch] = [:]
+        for m in wanplus {
+            let key = "\(m.date)|\(normName(m.a.name))|\(normName(m.b.name))"
+            let rev = "\(m.date)|\(normName(m.b.name))|\(normName(m.a.name))"
+            wpIndex[key] = m
+            if wpIndex[rev] == nil { wpIndex[rev] = m }
+        }
+        var out = KPLOfficialSource.matches(fromSeason: official)
+        var used = Set<String>()
+        for i in out.indices {
+            let m = out[i]
+            let key = "\(m.date)|\(normName(m.a.name))|\(normName(m.b.name))"
+            guard let wp = wpIndex[key] else { continue }
+            used.insert(wp.id)
+            var merged = m
+            merged.legs = wp.legs
+            merged.hasVideo = wp.hasVideo
+            merged.liveFlag = wp.liveFlag || m.liveFlag
+            if wp.over { merged.over = true }
+            if m.over || m.liveFlag {
+                merged.a.score = m.a.score
+                merged.b.score = m.b.score
+            } else {
+                merged.a.score = wp.a.score
+                merged.b.score = wp.b.score
+            }
+            if merged.stage.isEmpty { merged.stage = wp.stage }
+            out[i] = merged
+        }
+        for wp in wanplus where !used.contains(wp.id) { out.append(wp) }
+        return out
     }
 
     // MARK: - 实时通道

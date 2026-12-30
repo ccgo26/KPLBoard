@@ -39,6 +39,8 @@ const S = {
   playerTeam: '全部',
   playerQ: '',
   playerSort: 'kda',
+  /// iPhone 上默认只看关键 9 列（次要列被 CSS 隐藏），勾选「显示全部列」后展开
+  playerAllCols: false,
   /* 原画画廊 */
   galleryQ: '',
   /* 「选中候选后才检索」：pick = null | {kind:'hero'|'skin', hero, skin} */
@@ -81,12 +83,12 @@ function setBig(url, fb, cls) {
   el.alt = fb || '';
 }
 const pct = (v) => `${Math.round((Number(v) || 0) * 100)}%`;
+/* 官方（KPL 统计接口）通道不提供分均经济 / 伤害 / 承伤等字段（为 null），
+   直接 num(null) 会显示 0，误导成「数据是 0」——null/undefined 统一显示「—」。 */
+const num = (v) => (v == null ? '—' : Number(v).toLocaleString('zh-CN'));
+const nz = (v) => (v == null ? '—' : v);
 const esc = (s) =>
   String(s == null ? '' : s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
-const num = (v) => (v == null ? '—' : Number(v).toLocaleString('zh-CN'));
-/* 原样输出但 null → 「—」：官方（KPL 统计接口）通道不提供分均经济 / 伤害 / 承伤、
-   场均死亡 / 助攻等字段（为 null），直接输出会显示 undefined 或误导性的 0。 */
-const nz = (v) => (v == null ? '—' : v);
 
 /* 数据请求：统一走 KPLStore（本地缓存优先 + 后台更新 + 断网回落）。
  * opt.force 用于「立即同步」等需要强制走网络的场景。 */
@@ -112,10 +114,15 @@ function srcHint(updatedAt) {
   return fromCache ? `本地缓存 · 更新于 ${when}` : `实时数据 · 更新于 ${when}`;
 }
 
+/* 页头右侧的刷新按钮（图标）：放在页面右上角，已有内容（hint）自动左移让位 */
+const HEAD_REFRESH_SVG =
+  '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">' +
+  '<path d="M20.5 11.5a8.5 8.5 0 1 0-2.4 6.6"/><path d="M20.5 5.5v6h-6"/></svg>';
+
 function pageHead(title, desc, extra = '') {
   return `<div class="page-head">
     <div><h1>${title}</h1><p>${desc}</p></div>
-    <div class="hint">${extra}</div>
+    <div class="head-right"><div class="hint">${extra}</div><button class="head-refresh" type="button" title="刷新" aria-label="刷新">${HEAD_REFRESH_SVG}</button></div>
   </div>`;
 }
 
@@ -146,11 +153,28 @@ function restoreFocus(f) {
 function errorPanel(msg) {
   return `<div class="error-box">数据获取失败：${esc(msg)}<br><span style="font-size:12px;opacity:.8">可稍后重试；若持续失败，多为上游接口临时不可用。</span></div>`;
 }
+/** 页头里的错误提示：同步 / 刷新失败但页面还能正常显示时用。
+ *  WKWebView（BoardWebView 的 Coordinator）未实现 runJavaScriptAlertPanelWithMessage，
+ *  alert() 在 App 内什么都不显示，所以失败一律写进页头而不是弹窗。
+ *  插在 .head-right 最前面，不覆盖原有 hint（页头刷新按钮 / 立即同步按钮都在里面）。 */
+function headError(msg) {
+  const hr = $('#main .page-head .head-right');
+  if (!hr) return;
+  const old = hr.querySelector('.head-err');
+  if (old) old.remove(); // 连续失败只保留一条，不叠加
+  const el = document.createElement('span');
+  el.className = 'hint head-err';
+  el.style.color = 'var(--red)';
+  el.textContent = msg;
+  hr.insertBefore(el, hr.firstChild);
+}
 
 /* ---------------- 公共数据 ---------------- */
 async function loadHeroes() {
-  if (S.heroes) return S.heroes;
+  if (Array.isArray(S.heroes)) return S.heroes;
   const j = await api('/api/tools/heroes');
+  /* 用 Array.isArray 而非 truthy 判断：[] 是 truthy，
+     若上游那次返回无 heroes 字段，`S.heroes` 会变成 [] 并永久不再请求。 */
   S.heroes = j.heroes || [];
   return S.heroes;
 }
@@ -426,7 +450,7 @@ async function paintGradient() {
         <h2>完整榜单</h2>
         <span class="hint">共 ${list.length} 条 · 点击「英雄」列可跳转英雄详情</span>
       </div>
-      <div style="overflow-x:auto">
+      <div data-hscroll>
         <table class="player-table">
           <thead><tr>
             <th>名次</th><th>英雄</th><th>梯度</th><th>定位</th><th>分路</th><th>出场</th>
@@ -476,7 +500,10 @@ async function paintGradient() {
 async function viewItems() {
   const main = $('#main');
   const focus = captureFocus();
-  if (!S.items) {
+  /* 守卫：防抖定时器可能在本视图已切走后才到期，那时 #main 属于别的视图，
+     继续渲染会覆盖掉新视图的内容。 */
+  if (S.view !== 'items') return;
+  if (!Array.isArray(S.items)) {
     main.innerHTML = pageHead('装备', '王者荣耀官方装备库：类型 · 价格 · 属性', '') + loading('正在加载装备库…');
     try {
       S.items = (await api('/api/tools/items')).items || [];
@@ -547,7 +574,8 @@ async function viewItems() {
     viewItems();
   });
   $$('#itemGrid .item-card').forEach((el) =>
-    el.addEventListener('click', () => openItem((S.items || []).find((x) => x.id === el.dataset.id)))
+    /* dataset 取出的值恒为字符串，后端 id 可能是数字 → 统一转字符串比较，避免点击打不开详情 */
+    el.addEventListener('click', () => openItem((S.items || []).find((x) => String(x.id) === String(el.dataset.id))))
   );
   bindGoto();
   restoreFocus(focus);
@@ -594,9 +622,10 @@ function openItem(it) {
         : ''
     }`;
   $('#lbCap').innerHTML = `${esc(it.type)} · ${esc(it.name)} <a href="${esc(it.icon)}" target="_blank" rel="noopener">查看原图</a>`;
+  lockBodyScroll(true);
   $('#lightbox').classList.add('on');
   $$('#lbInfo .lb-chip').forEach((b) =>
-    b.addEventListener('click', () => openItem(all.find((x) => x.id === b.dataset.id)))
+    b.addEventListener('click', () => openItem(all.find((x) => String(x.id) === String(b.dataset.id))))
   );
 }
 
@@ -607,7 +636,7 @@ function section(title, inner) {
 
 /* ================= 铭文 ================= */
 async function loadRunes() {
-  if (S.runes) return S.runes;
+  if (S.runes && Array.isArray(S.runes.list)) return S.runes;
   S.runes = await api('/api/tools/runes');
   return S.runes;
 }
@@ -735,7 +764,8 @@ async function viewRunes(keepScroll) {
     S._rqTimer = setTimeout(() => viewRunes(true), 220);
   });
   $$('.rune-card').forEach((el) =>
-    el.addEventListener('click', () => openRune(((S.runes && S.runes.list) || []).find((x) => x.id === el.dataset.id)))
+    /* 同装备卡片：dataset.id 恒为字符串，铭文 id 可能是数字 */
+    el.addEventListener('click', () => openRune(((S.runes && S.runes.list) || []).find((x) => String(x.id) === String(el.dataset.id))))
   );
   bindGoto();
   restoreFocus(focus);
@@ -775,9 +805,10 @@ function openRune(r) {
   $('#lbCap').innerHTML = `${esc(r.colorName)} · ${esc(r.name)}（${r.grade} 级） <a href="${esc(
     r.icon
   )}" target="_blank" rel="noopener">查看原图</a>`;
+  lockBodyScroll(true);
   $('#lightbox').classList.add('on');
   $$('#lbInfo .lb-chip').forEach((b) =>
-    b.addEventListener('click', () => openRune((S.runes.list || []).find((x) => x.id === b.dataset.id)))
+    b.addEventListener('click', () => openRune((S.runes.list || []).find((x) => String(x.id) === String(b.dataset.id))))
   );
 }
 
@@ -994,7 +1025,7 @@ async function viewPlayer() {
     pageHead(
       '选手详情',
       '按赛季查看选手的 KDA、场均数据与英雄池 · 点击任意选手展开完整资料',
-      `${rows.length} / ${ps.length} 名选手 · ${srcHint()} · <button class="ph-link" id="pSync">立即同步</button>`
+      `${srcHint()} · <button class="ph-link" id="pSync">立即同步</button>`
     ) +
     `<div class="toolbar">
       <label for="pEvent">赛季</label>
@@ -1013,34 +1044,50 @@ async function viewPlayer() {
         <h2>选手榜单</h2>
         <span class="hint">名次 = 赛季内 KDA 排名 · 主打分路由英雄池按出场加权得出</span>
       </div>
-      <div style="overflow-x:auto">
+      <div data-hscroll>
         <table class="player-table">
           <thead><tr>
-            <th>#</th><th>名次</th><th>选手</th><th>战队</th><th>分路</th><th>场次</th><th>胜-负</th><th>胜率</th><th>KDA</th>
-            <th>场均 K/D/A</th><th>分均经济</th><th>经济占比</th><th>分均伤害</th><th>伤害占比</th><th>分均承伤</th><th>承伤占比</th><th>参团率</th><th>英雄池</th>
+            <th data-col="seq">#</th>
+            <th data-col="rank">名次</th>
+            <th data-col="name">选手</th>
+            <th data-col="team">战队</th>
+            <th data-col="lane">分路</th>
+            <th data-col="games">场次</th>
+            <th data-col="wl">胜-负</th>
+            <th data-col="wr">胜率</th>
+            <th data-col="kda">KDA</th>
+            <th data-col="kda3" data-priority="2">场均 K/D/A</th>
+            <th data-col="gpm" data-priority="2">分均经济</th>
+            <th data-col="gpct" data-priority="2">经济占比</th>
+            <th data-col="dmgm" data-priority="2">分均伤害</th>
+            <th data-col="dmgp" data-priority="2">伤害占比</th>
+            <th data-col="tpm" data-priority="2">分均承伤</th>
+            <th data-col="tpp" data-priority="2">承伤占比</th>
+            <th data-col="att" data-priority="2">参团率</th>
+            <th data-col="pool">英雄池</th>
           </tr></thead>
           <tbody>
             ${rows
               .map(
                 (p, i) => `<tr data-id="${p.id}">
-                  <td>${i + 1}</td>
-                  <td><b class="rank-num">${p.rank || i + 1}</b></td>
-                  <td class="nm">${esc(p.name)}</td>
-                  <td class="tm">${esc(p.team || '—')}</td>
-                  <td><span class="tag lane">${esc(p.lane || '未知')}</span></td>
-                  <td>${p.games}</td>
-                  <td>${p.wins != null ? `${p.wins}-${p.losses}` : '—'}</td>
-                  <td>${p.winRate != null ? pct(p.winRate) : '—'}</td>
-                  <td><b>${p.kda}</b></td>
-                  <td>${nz(p.kills)} / ${nz(p.deaths)} / ${nz(p.assists)}</td>
-                  <td>${num(p.goldPerMin)}</td>
-                  <td>${p.goldPercent || '—'}</td>
-                  <td>${num(p.dmgPerMin)}</td>
-                  <td>${p.dmgPercent || '—'}</td>
-                  <td>${num(p.dmgTakenPerMin)}</td>
-                  <td>${p.dmgTakenPercent || '—'}</td>
-                  <td>${p.attendRate || '—'}</td>
-                  <td>${p.pool && p.pool.length ? `<span class="pill">${p.pool.length} 位</span>` : '<span class="hint">暂无</span>'}</td>
+                  <td data-col="seq">${i + 1}</td>
+                  <td data-col="rank"><b class="rank-num">${p.rank || i + 1}</b></td>
+                  <td data-col="name" class="nm">${esc(p.name)}</td>
+                  <td data-col="team" class="tm">${esc(p.team || '—')}</td>
+                  <td data-col="lane"><span class="tag lane">${esc(p.lane || '未知')}</span></td>
+                  <td data-col="games">${p.games}</td>
+                  <td data-col="wl">${p.wins != null ? `${p.wins}-${p.losses}` : '—'}</td>
+                  <td data-col="wr">${p.winRate != null ? pct(p.winRate) : '—'}</td>
+                  <td data-col="kda"><b>${p.kda}</b></td>
+                  <td data-col="kda3" data-priority="2">${nz(p.kills)} / ${nz(p.deaths)} / ${nz(p.assists)}</td>
+                  <td data-col="gpm" data-priority="2">${num(p.goldPerMin)}</td>
+                  <td data-col="gpct" data-priority="2">${p.goldPercent || '—'}</td>
+                  <td data-col="dmgm" data-priority="2">${num(p.dmgPerMin)}</td>
+                  <td data-col="dmgp" data-priority="2">${p.dmgPercent || '—'}</td>
+                  <td data-col="tpm" data-priority="2">${num(p.dmgTakenPerMin)}</td>
+                  <td data-col="tpp" data-priority="2">${p.dmgTakenPercent || '—'}</td>
+                  <td data-col="att" data-priority="2">${p.attendRate || '—'}</td>
+                  <td data-col="pool">${p.pool && p.pool.length ? `<span class="pill">${p.pool.length} 位</span>` : '<span class="hint">暂无</span>'}</td>
                 </tr>`
               )
               .join('') || '<tr><td colspan="18" class="empty">没有匹配的选手</td></tr>'}
@@ -1079,7 +1126,10 @@ async function viewPlayer() {
         delete S.playerCache[eid];
         await api(`/api/tools/players?event=${encodeURIComponent(eid)}`, { force: true });
       } catch (e) {
-        /* 失败也继续重渲染：会回落到本地缓存并给出提示 */
+        /* 失败不能静默：否则按钮文案恢复后页面纹丝不动，
+           用户无法区分「同步成功但数据没变」与「同步失败」。
+           WKWebView 未实现 alert，必须写进页头。 */
+        headError('同步失败：' + (e.message || e));
       }
       await viewPlayer();
       const again = $('#pSync');
@@ -1090,7 +1140,8 @@ async function viewPlayer() {
     });
   $$('.player-table tbody tr[data-id]').forEach((tr) =>
     tr.addEventListener('click', () => {
-      const p = ps.find((x) => x.id === tr.dataset.id);
+      /* dataset.id 恒为字符串，选手 id 可能是数字 → 统一转字符串比较 */
+      const p = ps.find((x) => String(x.id) === String(tr.dataset.id));
       if (p) paintPlayerDetail(p, meta);
     })
   );
@@ -1108,7 +1159,7 @@ function paintPlayerDetail(p, meta) {
     ['主打分路', p.lane || '未知'],
     ['擅长位置', (p.types || []).join(' / ') || '—'],
     ['赛季名次', p.rank ? `第 ${p.rank} 名 / ${(p.rankPct ? p.rankPct + '%' : '')}`.trim() : '—'],
-    ['出场场次', p.wins != null ? `${p.games} 场（${p.wins} 胜 ${p.losses} 负）` : `${p.games} 场`],
+    ['出场场次', `${p.games} 场${p.wins != null ? `（${p.wins} 胜 ${p.losses} 负）` : ''}`],
     ['出场时长', p.durationMin ? `${p.durationMin} 分钟` : '—'],
     ['MVP 次数', p.mvp != null ? `${p.mvp}` : '—'],
     ['英雄池', p.pool && p.pool.length ? `${p.pool.length} 位英雄` : '暂无（上游未收录）'],
@@ -1116,8 +1167,8 @@ function paintPlayerDetail(p, meta) {
     ['伤害转化率', p.dmgConversion ? `${p.dmgConversion}` : '—'],
   ];
   const kpis = [
-    ['胜率', p.winRate != null ? pct(p.winRate) : '—', p.winRate >= 0.5 ? 'var(--green)' : '#ff8a95'],
-    ['KDA', p.kda, 'var(--gold)'],
+    ['胜率', p.winRate != null ? pct(p.winRate) : '—', p.winRate == null ? '' : p.winRate >= 0.5 ? 'var(--green)' : '#ff8a95'],
+    ['KDA', p.kda != null ? p.kda : '—', 'var(--gold)'],
     ['场均 K / D / A', `${nz(p.kills)} / ${nz(p.deaths)} / ${nz(p.assists)}`, ''],
     ['分均经济', num(p.goldPerMin), ''],
     ['经济占比', p.goldPercent || '—', ''],
@@ -1126,7 +1177,8 @@ function paintPlayerDetail(p, meta) {
     ['分均承伤', num(p.dmgTakenPerMin), ''],
     ['承伤占比', p.dmgTakenPercent || '—', ''],
     ['参团率', p.attendRate || '—', ''],
-    ['总击杀 / 助攻', `${p.totals ? p.totals.kills : 0} / ${p.totals ? p.totals.assists : 0}`, ''],
+    // 官方通道 totals 只有 kills（助攻为 null）→ 缺哪项显示「—」，不误导成 0
+    ['总击杀 / 助攻', `${p.totals && p.totals.kills != null ? p.totals.kills : '—'} / ${p.totals && p.totals.assists != null ? p.totals.assists : '—'}`, ''],
   ];
   box.innerHTML = `
     <div class="panel">
@@ -1159,7 +1211,7 @@ function paintPlayerDetail(p, meta) {
               ${KPLImg.tag(h.icon, { w: 34, h: 34, fb: h.name, alt: h.name })}
               <div>
                 <div class="nm">${esc(h.name)}${h.alias ? `<span class="alias">${esc(h.alias)}</span>` : ''}</div>
-                <div class="m">${h.games} 场 · 胜率 ${pct(h.winRate)} · KDA ${h.kda}</div>
+                <div class="m">${h.games} 场 · 胜率 ${pct(h.winRate)}${h.kda != null ? ` · KDA ${h.kda}` : ''}</div>
                 <div class="tags">${(h.lanes || []).map((l) => `<span class="tag lane">${esc(l)}</span>`).join('')}${(h.types || [])
                   .map((x) => `<span class="tag">${esc(x)}</span>`)
                   .join('')}</div>
@@ -1198,6 +1250,19 @@ async function loadSkins() {
   if (S.skins) return S.skins;
   S.skins = await api('/api/tools/skins');
   return S.skins;
+}
+
+/* 画廊的「英雄 × 皮肤」扁平列表：数据量大（上千条），缓存起来避免每次重渲染重建。
+   以 d.heroes 的引用做键：S.skins 被替换（如刷新）时自动失效重建。 */
+let _flatCache = null;
+function flatSkinsCache() {
+  const d = S.skins;
+  if (!d || !d.heroes) return [];
+  if (_flatCache && _flatCache.src === d.heroes) return _flatCache.list;
+  const list = [];
+  for (const h of d.heroes) for (const s of h.skins || []) list.push({ h, s });
+  _flatCache = { src: d.heroes, list };
+  return list;
 }
 
 /** 组内排序 */
@@ -1408,8 +1473,9 @@ async function viewGallery(keepScroll) {
   };
 
   /* 候选数据：英雄（名称 / 拼音 / 职业 / 分路）+ 皮肤名 */
-  const flatSkins = [];
-  for (const h of d.heroes) for (const s of h.skins) flatSkins.push({ h, s });
+  /* 每次重渲染（chip 点击/搜索/排序）都重建会构造上千个 {h,s} 对象，
+     而候选只取其中 6 条 → 提升为模块级懒缓存，随 S.skins 生命周期。 */
+  const flatSkins = flatSkinsCache();
   const candidates = (qq) => {
     const ql = qq.toLowerCase();
     const out = [];
@@ -1668,15 +1734,42 @@ function openLightbox(url, cap) {
   setBig(url, cap, 'lb-skin');
   $('#lbInfo').innerHTML = '';
   $('#lbCap').innerHTML = `${esc(cap || '')} <a href="${esc(url)}" target="_blank" rel="noopener">查看原图</a>`;
+  lockBodyScroll(true);
   $('#lightbox').classList.add('on');
 }
 function closeLightbox() {
   $('#lightbox').classList.remove('on');
+  lockBodyScroll(false);
   const el = $('#lbImg');
   el.dataset.done = '1'; // 先标记，避免清空 src 触发一次 error 事件
   el.className = 'im';
   el.src = KPLImg.ph('', 4, 4);
   $('#lbInfo').innerHTML = '';
+}
+
+/* 弹层打开时锁住页面滚动：否则在遮罩上滑动会带着下面的页面一起滚
+   （iOS 上配合橡皮筋与 -webkit-overflow-scrolling 尤其明显）。
+   记录并还原 scrollY，避免关闭后页面跳回顶部。装备/铭文/皮肤三个入口共用。 */
+let _lbScrollY = 0;
+function lockBodyScroll(on) {
+  const b = document.body;
+  if (on) {
+    if (b.style.overflow === 'hidden') return; // 已锁则不重复记录
+    _lbScrollY = window.scrollY || 0;
+    b.style.overflow = 'hidden';
+    b.style.position = 'fixed';
+    b.style.top = `-${_lbScrollY}px`;
+    b.style.left = '0';
+    b.style.right = '0';
+  } else {
+    if (b.style.overflow !== 'hidden') return;
+    b.style.overflow = '';
+    b.style.position = '';
+    b.style.top = '';
+    b.style.left = '';
+    b.style.right = '';
+    window.scrollTo(0, _lbScrollY);
+  }
 }
 
 /* ================= 版本动态（王者荣耀官网） =================
@@ -1690,7 +1783,32 @@ const PATCH_DIRS = ['全部', '增强', '削弱', '调整'];
 
 async function loadPatch(force) {
   if (S.patch && !force) return S.patch;
-  S.patch = await api(`/api/patch?what=feed&limit=8${force ? '&t=' + Date.now() : ''}`);
+  /* 强制刷新必须两层都穿透：
+   * 1) { force: true } → KPLStore 强制走网络，绕过 IDB/内存缓存；
+   * 2) URL 加 &_f=1 → Swift 侧 PatchStore 绕过内嵌磁盘缓存直打上游
+   *    （_f 会被 KPLStore 从缓存键剔除，不影响缓存命中；
+   *     且后台 revalidate 沿用原始 path，之后每轮重验证同样走上游）。
+   * 此前把 force 拼成 t=时间戳——缓存键剔除该参数、Swift 也不认识，
+   * 等于没传，刷新按钮看起来「点了没反应」。 */
+  try {
+    S.patch = await api(`/api/patch?what=feed&limit=8${force ? '&_f=1' : ''}`,
+                        force ? { force: true } : undefined);
+  } catch (e) {
+    /* 强制刷新失败：KPLStore 会自行回落旧缓存（api() 网络失败且 rec 存在时
+       返回 rec.v，不抛错），走到这里说明连旧缓存都没有（如首次使用且断网）。
+       重新普通拉一次，让错误信息或空态自然呈现，不由这里吞掉。 */
+    if (!force) throw e;
+    S.patch = await api('/api/patch?what=feed&limit=8');
+  }
+  /* 强制刷新成功但仍回落到缓存数据的提示：api() 网络失败时返回旧缓存并
+     标记 status.lastError，这里把它显性化——用户点的是「同步」，
+     拿到的若是旧数据应当被告知，而不是误以为已是最新。 */
+  if (force) {
+    const st = window.KPLStore && window.KPLStore.status;
+    if (st && st.lastError) {
+      setTimeout(() => headError('同步失败，当前显示离线缓存：' + st.lastError), 0);
+    }
+  }
   return S.patch;
 }
 
@@ -1849,10 +1967,18 @@ function paintPatch() {
       sync.textContent = '同步中…';
       try {
         await api('/api/patch?what=refresh&force=1');
+        /* 清掉本视图内存缓存再强制走网络：Swift 侧 refresh 返回的是统计摘要，
+           真正的公告 / 调整数据来自下一次 /api/patch?what=feed——必须带
+           { force: true } + &_f=1 双层绕过缓存，否则拿到的还是旧 feed，
+           前端也因「内容无变化」不重渲染（表现为点了同步页面不更新）。 */
+        CACHE_CLEAR.patch('');
         await loadPatch(true);
         paintPatch();
       } catch (e) {
-        alert('同步失败：' + (e.message || e));
+        /* WKWebView 未实现 JS alert 面板（BoardWebView 的 Coordinator 里没有
+           runJavaScriptAlertPanelWithMessage），alert() 在 App 内静默失败 →
+           改用页头提示，与项目其余错误处理一致 */
+        headError('同步失败：' + (e.message || e));
       } finally {
         const b = $('#pfSync');
         if (b) {
@@ -1901,7 +2027,9 @@ const CACHE_CLEAR = {
     if (/^\/api\/tools\/coverage/.test(key)) { S.coverage = null; S.gradientCache = {}; }
     else S.gradientCache = {};
   },
-  hero: () => { S.heroes = null; S.heroDetail = null; },
+  /* 真实缓存字段是 S.heroCache（英雄详情按 id 缓存），此前写成不存在的 S.heroDetail，
+     刷新后详情仍停留在旧数据上 */
+  hero: () => { S.heroes = null; S.heroCache = {}; },
   player: (key) => {
     if (/^\/api\/tools\/coverage/.test(key)) { S.coverage = null; S.playerCache = {}; }
     else S.playerCache = {};
@@ -1929,6 +2057,13 @@ function onDataUpdated(e) {
 /** 切换到某个工具子视图；param 可选（英雄 id / 赛事 id） */
 function go(view, param) {
   if (!VIEWS[view]) view = 'items';
+  /* 切视图时必须清掉所有挂起的防抖定时器：在搜索框输入一半切走后，
+     200-260ms 到期的 viewItems/viewPlayer 等仍会执行，把内容写进新视图的 #main。 */
+  clearTimeout(S._gqTimer);
+  clearTimeout(S._iqTimer);
+  clearTimeout(S._rqTimer);
+  clearTimeout(S._hqTimer);
+  clearTimeout(S._pqTimer);
   S.view = view;
   if (param) {
     if (S.view === 'hero') S.heroId = param;
@@ -1954,6 +2089,31 @@ function mount() {
     if (e.key === 'Escape') closeLightbox();
   });
   window.addEventListener('kpl:data', onDataUpdated);
+
+  /* 页头刷新按钮：强制走一次网络重验证，再重渲染当前工具视图 */
+  document.addEventListener('click', async (e) => {
+    const btn = e.target.closest('.head-refresh');
+    if (!btn || btn.classList.contains('loading')) return;
+    btn.classList.add('loading');
+    try {
+      if (window.KPLStore) await window.KPLStore.refreshAll();
+      const view = S.view;
+      if (CACHE_CLEAR[view]) {
+        CACHE_CLEAR[view]('');
+        CACHE_CLEAR[view]('/api/tools/coverage'); // 连带清掉 coverage 依赖的内存缓存
+      }
+      /* 版本动态必须**强制穿透**两层缓存：refreshAll 只是普通重验证——
+         Swift 内嵌缓存 30 分钟 TTL 内返回相同 JSON，前端判定「无变化」
+         不派发更新，表现就是原生刷新按钮点了公告也不动（立即同步入口
+         自己带 force，不受影响）。 */
+      if (view === 'patch') await loadPatch(true);
+      await go(view);
+    } catch (_) {
+      /* 刷新失败不打断页面：数据层已有离线回落 */
+    } finally {
+      btn.classList.remove('loading');
+    }
+  });
 }
 
 window.KPLTools = {

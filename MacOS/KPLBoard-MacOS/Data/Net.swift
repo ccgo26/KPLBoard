@@ -9,46 +9,40 @@ enum Net {
         case badStatus(Int)
         case notJSON
         case upstream(String)
-        case badURL(String)
 
         var errorDescription: String? {
             switch self {
             case .badStatus(let c): return "上游返回 \(c)"
             case .notJSON: return "响应不是合法 JSON"
             case .upstream(let m): return m
-            case .badURL(let u): return "URL 非法（\(u)）"
             }
         }
     }
 
-    /// 统一创建 URL：上游 id 含非法字符（空格 / 未编码中文）时返回 nil，
-    /// 此处用 guard 抛出而非强制解包，避免直接 fatalError 拖垮 App。
-    private static func makeURL(_ s: String) throws -> URL {
-        guard let u = URL(string: s) else { throw NetError.badURL(s) }
+    /// 安全构造 URL：URL 由字符串拼接而成，含非法字符（中文/空格/未编码）时
+    /// `URL(string:)` 会返回 nil。此前全部用 `!` 强制解包——一旦上游返回带中文的
+    /// stageId 或配置里出现空格 id 就直接崩溃。改为可捕获的错误。
+    private static func makeURL(_ url: String) throws -> URL {
+        guard let u = URL(string: url) else { throw NetError.upstream("非法 URL: \(url)") }
         return u
     }
 
-    /// 按超时档位复用 session（ephemeral，不落 cookie/缓存）。
-    /// 之前每个请求都新建 URLSession 且从不 invalidate，session 及其底层
-    /// 连接池会一直滞留；按 timeout 建一个小缓存池，常见 3~4 个档位全部复用。
-    private static let sessionLock = NSLock()
-    private static var sessionPool: [Int: URLSession] = [:]
-
-    private static func session(timeout: TimeInterval) -> URLSession {
-        let bucket = Int(timeout)
-        sessionLock.lock()
-        defer { sessionLock.unlock() }
-        if let hit = sessionPool[bucket] { return hit }
-        let cfg = URLSessionConfiguration.ephemeral
-        cfg.timeoutIntervalForRequest = timeout
-        cfg.timeoutIntervalForResource = timeout
+    /// 共享 session：此前每个请求都 `URLSession(configuration: .ephemeral)` 新建一个，
+    /// 用完既不复用也不 invalidate —— TCP/TLS 握手每次重来，且 .ephemeral 意味着
+    /// 没有 URLCache、没有 ETag/304 复用，看板 20s 轮询会把整份赛程完整重下。
+    /// 改为进程级单例（.default 具备缓存能力），超时改在 URLRequest 上按请求设置。
+    private static let shared: URLSession = {
+        let cfg = URLSessionConfiguration.default
         cfg.httpAdditionalHeaders = ["User-Agent": ua]
-        cfg.httpShouldSetCookies = false
-        cfg.httpCookieAcceptPolicy = .never
-        let s = URLSession(configuration: cfg)
-        sessionPool[bucket] = s
-        return s
-    }
+        cfg.timeoutIntervalForRequest = 20      // 兜底；实际超时由请求自身覆盖
+        cfg.timeoutIntervalForResource = 60
+        cfg.urlCache = URLCache(memoryCapacity: 8 * 1024 * 1024,
+                                diskCapacity: 64 * 1024 * 1024,
+                                diskPath: "kpl.netcache")
+        return URLSession(configuration: cfg)
+    }()
+
+    private static func session(timeout: TimeInterval) -> URLSession { shared }
 
     /// POST application/x-www-form-urlencoded，返回 JSON 对象
     static func postForm(_ url: String,
@@ -60,6 +54,7 @@ enum Net {
         let body = (comps.percentEncodedQuery ?? "").data(using: .utf8) ?? Data()
 
         var req = URLRequest(url: try makeURL(url))
+        req.timeoutInterval = timeout   // session 已共享，超时必须按请求设置
         req.httpMethod = "POST"
         req.httpBody = body
         req.setValue("application/x-www-form-urlencoded; charset=UTF-8", forHTTPHeaderField: "Content-Type")
@@ -85,6 +80,7 @@ enum Net {
         let body = (comps.percentEncodedQuery ?? "").data(using: .utf8) ?? Data()
 
         var req = URLRequest(url: try makeURL(url))
+        req.timeoutInterval = timeout   // session 已共享，超时必须按请求设置
         req.httpMethod = "POST"
         req.httpBody = body
         req.setValue("application/x-www-form-urlencoded; charset=UTF-8", forHTTPHeaderField: "Content-Type")
@@ -108,6 +104,7 @@ enum Net {
                          headers: [String: String] = [:],
                          timeout: TimeInterval = 12) async throws -> [String: Any] {
         var req = URLRequest(url: try makeURL(url))
+        req.timeoutInterval = timeout   // session 已共享，超时必须按请求设置
         req.httpMethod = "POST"
         req.httpBody = try JSONSerialization.data(withJSONObject: body)
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
@@ -137,6 +134,7 @@ enum Net {
                            headers: [String: String] = [:],
                            timeout: TimeInterval = 15) async throws -> Any {
         var req = URLRequest(url: try makeURL(url))
+        req.timeoutInterval = timeout   // session 已共享，超时必须按请求设置
         req.httpMethod = "GET"
         req.setValue("*/*", forHTTPHeaderField: "Accept")
         for (k, v) in headers { req.setValue(v, forHTTPHeaderField: k) }
@@ -150,10 +148,16 @@ enum Net {
     /// GET 原始字节 + 响应对象。图片可达性探测、GBK 页面抓取、取 Set-Cookie 都用它。
     /// 返回 HTTPURLResponse 而不仅是头字典：`allHeaderFields` 的 value 可能是数组，
     /// 直接 as? [String: String] 会整体失败，用 `value(forHTTPHeaderField:)` 才稳。
+    ///
+    /// ⚠️ 与 Net 其他方法不同：这里**不校验状态码**（是唯一的一个）——
+    /// 调用方拿到的可能是 4xx/5xx 的错误页，必须自行检查 `status`。
+    /// 现有三个调用点都已正确校验（其中英雄详情特意把 404 当「官网未建页」
+    /// 下发基础资料版详情，是有意为之，不是遗漏）。新增调用点时务必校验。:)` 才稳。
     static func getRaw(_ url: String,
                        headers: [String: String] = [:],
                        timeout: TimeInterval = 15) async throws -> (Data, Int, HTTPURLResponse?) {
         var req = URLRequest(url: try makeURL(url))
+        req.timeoutInterval = timeout   // session 已共享，超时必须按请求设置
         req.httpMethod = "GET"
         for (k, v) in headers { req.setValue(v, forHTTPHeaderField: k) }
         let (data, resp) = try await session(timeout: timeout).data(for: req)
@@ -165,6 +169,7 @@ enum Net {
                         headers: [String: String] = [:],
                         timeout: TimeInterval = 15) async throws -> String {
         var req = URLRequest(url: try makeURL(url))
+        req.timeoutInterval = timeout   // session 已共享，超时必须按请求设置
         req.httpMethod = "GET"
         req.setValue("*/*", forHTTPHeaderField: "Accept")
         for (k, v) in headers { req.setValue(v, forHTTPHeaderField: k) }
@@ -186,15 +191,23 @@ enum Net {
         let body = (comps.percentEncodedQuery ?? "").data(using: .utf8) ?? Data()
 
         var req = URLRequest(url: try makeURL(url))
+        req.timeoutInterval = timeout   // session 已共享，超时必须按请求设置
         req.httpMethod = "POST"
         req.httpBody = body
         req.setValue("application/x-www-form-urlencoded; charset=UTF-8", forHTTPHeaderField: "Content-Type")
         for (k, v) in headers { req.setValue(v, forHTTPHeaderField: k) }
 
-        // 关掉自动 cookie 处理：签名要用请求返回的原始 Set-Cookie，且 cookie 由我们手动带。
-        // session() 统一建池时已关闭 cookie（httpShouldSetCookies=false + acceptPolicy=.never），
-        // 这里直接复用池里的 session，不再每次新建。
-        let sess = session(timeout: timeout)
+        // 关掉自动 cookie 处理：签名要用请求返回的原始 Set-Cookie，且 cookie 由我们手动带
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.timeoutIntervalForRequest = timeout
+        cfg.timeoutIntervalForResource = timeout
+        cfg.httpAdditionalHeaders = ["User-Agent": ua]
+        cfg.httpShouldSetCookies = false
+        cfg.httpCookieAcceptPolicy = .never
+        let sess = URLSession(configuration: cfg)
+        // 用完必须 invalidate：否则 session（及其底层 delegate / 连接池）泄漏。
+        // 玩加分页一赛季最多 21 次请求 → 每赛季泄漏 21 个 session。
+        defer { sess.finishTasksAndInvalidate() }
 
         let (data, resp) = try await sess.data(for: req)
         guard let http = resp as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
@@ -207,7 +220,11 @@ enum Net {
     /// GET JSON（PandaScore 聚合源）
     static func getJSON(_ url: String, timeout: TimeInterval = 12) async throws -> [String: Any] {
         var req = URLRequest(url: try makeURL(url))
+        req.timeoutInterval = timeout   // session 已共享，超时必须按请求设置
         req.httpMethod = "GET"
+        // 实时比分专用：显式禁本地缓存。共享 session 带 URLCache，
+        // 上游虽回 no-store，但不该让「20 秒前的比分」有任何被复用的可能。
+        req.cachePolicy = .reloadIgnoringLocalCacheData
         req.setValue("application/json", forHTTPHeaderField: "Accept")
         let (data, resp) = try await session(timeout: timeout).data(for: req)
         guard let http = resp as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
@@ -229,7 +246,6 @@ extension Dictionary where Key == String {
         if let d = self[k] as? Double { return Int(d) }
         return 0
     }
-
     /// Unix 秒取值：官方源的时间戳是字符串（"1790920800"），其他源可能是数字，
     /// 两种情况都要能读。取不到 / 解析失败返回 0。
     func epoch(_ k: String) -> Int {

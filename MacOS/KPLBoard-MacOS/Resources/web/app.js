@@ -24,6 +24,19 @@ const state = {
 
 const $ = (s) => document.querySelector(s);
 
+/* HTML 转义：所有插入 innerHTML 的**上游值**都必须过这一层。
+ * 上游队名/阶段名来自 events.json 与玩加/PandaScore 抓取，含 < > " &
+ * 时会破坏属性闭合（title 提前结束、下拉选项截断），甚至注入脚本——
+ * WKWebView 里页面与 /api 同源，注入即可读写全部 localStorage。
+ * 与 tools.js 的 esc() 完全一致。前端常量（i.k/i.v）与数字（r.rank）可豁免。 */
+const esc = (s) =>
+  String(s == null ? '' : s)
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+
 /* ---------- 工具 ---------- */
 function fmtTime(ts) {
   const d = new Date(ts);
@@ -35,7 +48,12 @@ function bjTodayKey() {
   return `${now.getUTCFullYear()}${String(now.getUTCMonth() + 1).padStart(2, '0')}${String(now.getUTCDate()).padStart(2, '0')}`;
 }
 function parseDateKey(k) {
+  // 必须校验格式：非 YYYYMMDD（如 '2024-1-5'）会解析出 NaN → Invalid Date，
+  // 进而把 state.weekOffset 污染成 NaN，导致赛程日历永久空白且无法恢复。
+  // fmtDateLabel 里已有同类保护（k.length !== 8），这里是遗漏。
+  if (typeof k !== 'string' || !/^\d{8}$/.test(k)) return null;
   const y = +k.slice(0, 4), m = +k.slice(4, 6), d = +k.slice(6, 8);
+  if (!Number.isFinite(y) || !Number.isFinite(m) || !Number.isFinite(d)) return null;
   return new Date(Date.UTC(y, m - 1, d));
 }
 function mondayOf(date) {
@@ -45,9 +63,12 @@ function mondayOf(date) {
   return d;
 }
 function weekDiff(dateKey) {
-  const a = mondayOf(parseDateKey(dateKey));
+  const pd = parseDateKey(dateKey);
+  if (!pd) return 0;                       // 非法日期：回退本周，不污染 weekOffset
+  const a = mondayOf(pd);
   const b = mondayOf(parseDateKey(bjTodayKey()));
-  return Math.round((a - b) / (7 * 86400000));
+  const n = Math.round((a - b) / (7 * 86400000));
+  return Number.isFinite(n) ? n : 0;
 }
 function weekRange(offset) {
   const base = mondayOf(parseDateKey(bjTodayKey()));
@@ -58,17 +79,6 @@ function weekRange(offset) {
 }
 function shortName(n, len) {
   return (n || '').length > len ? n.slice(0, len) : n || '—';
-}
-
-/* 转义：队名 / 阶段名来自上游 JSON，可能含 "、<、&，
-   直接拼进 innerHTML 或 title= 属性会破坏标签或被注入。与 tools.js 的 esc 保持一致。 */
-function esc(s) {
-  return String(s ?? '')
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;')
-    .replace(/'/g, '&#39;');
 }
 
 /* 颜色白名单校验：accent / groupDot 会被拼进 style="--accent:…"（CSS 注入上下文）。
@@ -184,7 +194,7 @@ function timeline() {
   });
 }
 
-/** renderTabs 每次轮询都被调用（77 个 option 全量重建，会打断 macOS 上展开的下拉）。
+/** renderTabs 每次轮询都被调用（78 个 option 全量重建，会打断 macOS 上展开的下拉）。
     用「列表内容签名 + 当前赛季」判断列表是否真的变了：没变就只同步选中项。 */
 let _tabsSignature = '';
 function eventsSignature() {
@@ -622,7 +632,7 @@ function renderSchedule(matches) {
               <span class="${bWin ? 'w' : ''}">${finished || isLive ? sc.b : '-'}</span>
             </div>
             <div class="sname right ${bWin ? 'winner' : finished ? 'loser' : ''}" title="${esc(m.b.name)}">${esc(m.b.name)}</div>
-            <div class="sstage" title="${esc(m.stage || '')}">${esc(stageShort(m.stage) || (isLive ? 'LIVE' : '—'))}</div>
+            <div class="sstage" title="${esc(m.stage || '')}">${esc(stageShort(m.stage)) || (isLive ? 'LIVE' : '—')}</div>
           </div>`;
         })
         .filter(Boolean)
@@ -688,7 +698,8 @@ async function load(manual = false) {
 
     // 已结束赛季默认定位到末周，进行中赛季定位本周
     if (state.firstLoadDone !== json.event.id) {
-      const last = json.matches.length ? json.matches[json.matches.length - 1].date : null;
+      // 552 行已用 `json.matches || []` 承认 matches 可能缺失，这里必须用 msAll 而非裸访问
+      const last = msAll.length ? msAll[msAll.length - 1].date : null;
       state.weekOffset = json.event.active ? 0 : last ? weekDiff(last) : 0;
       state.firstLoadDone = json.event.id;
     }
@@ -786,9 +797,32 @@ function scheduleNext() {
 
 function tick() {
   $('#clock').textContent = fmtTime(Date.now());
-  const left = Math.max(0, Math.ceil((state.nextAt - Date.now()) / 1000));
-  $('#countdown').textContent = `下次刷新 ${left}s`;
 }
+
+/* ---------- 前后台切换：暂停 / 恢复轮询与时钟 ----------
+ * 页面隐藏（App 进后台、切到其它工具页）时清掉两个定时器：
+ * tickTimer 每秒刷时钟，timer 每 8s 触发全量 innerHTML 重建，
+ * 后台空跑既耗电发热又白费网络。恢复时立即 load() 拿最新数据，
+ * 轮询间隔沿用 scheduleNext() 里的 REFRESH_* 常量，不在这里写死。 */
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden) {
+    clearInterval(state.tickTimer);
+    state.tickTimer = null;
+    clearTimeout(state.timer);
+    state.timer = null;
+  } else {
+    if (state.tickTimer === null) {
+      tick(); // 先补一次时钟，避免回到前台看到旧时间闪一下
+      state.tickTimer = setInterval(tick, 1000);
+    }
+    if (state.timer === null) {
+      if (state.loading) return; // 加载中：它自己的 finally 会 scheduleNext()
+      if (!state.eventId) return; // 赛季列表还没到：init() 里的 load() 会接手，
+                                  // 这里不能调 scheduleNext()，否则会排上第二个 timer
+      load(); // 立即刷新一次，随后由 scheduleNext() 恢复轮询
+    }
+  }
+});
 
 /* ---------- 事件绑定 ---------- */
 $('#refreshBtn').addEventListener('click', () => load(true));
@@ -803,9 +837,10 @@ $('#nextWeek').addEventListener('click', () => {
 $('#homeWeek').addEventListener('click', () => {
   const ev = state.data && state.data.event;
   if (!ev) return;
-  const last = state.data.matches.length ? state.data.matches[state.data.matches.length - 1].date : null;
+  const ms = state.data.matches || [];
+  const last = ms.length ? ms[ms.length - 1].date : null;
   state.weekOffset = ev.active ? 0 : last ? weekDiff(last) : 0;
-  renderSchedule(state.data.matches);
+  renderSchedule(ms);
 });
 $('#stageSelect').addEventListener('change', (e) => {
   state.stage = e.target.value;

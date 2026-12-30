@@ -7,14 +7,14 @@
 <meta name="theme-color" content="#0b0e17">
 <link rel="icon" href="favicon.ico" type="image/x-icon">
 <title>KPL 赛事比分看板 · 2016-现在</title>
-<link rel="stylesheet" href="style.css?v=20261007f">
-<link rel="stylesheet" href="tools.css?v=20261007f">
-<link rel="stylesheet" href="shell.css?v=20261007f">
-<link rel="stylesheet" href="theme.css?v=20261007f">
+<link rel="stylesheet" href="style.css?v=20261230a">
+<link rel="stylesheet" href="tools.css?v=20261230a">
+<link rel="stylesheet" href="shell.css?v=20261230a">
+<link rel="stylesheet" href="theme.css?v=20261230a">
 <!-- macOS 适配层：必须放在最后，才能覆盖上面各文件的响应式断点 -->
-<link rel="stylesheet" href="mac.css?v=20261008b">
+<link rel="stylesheet" href="mac.css?v=20261230a">
 <!-- 主题须先于渲染执行，避免刷新瞬间闪白/闪黑 -->
-<script src="theme.js?v=20261007f"></script>
+<script src="theme.js?v=20261230a"></script>
 </head>
 <body>
 <div class="bg-glow"></div>
@@ -50,11 +50,13 @@
       <span class="cb-time" id="cacheTime"></span>
       <button class="mini-btn" id="cacheRetry">重试联网</button>
       <button class="mini-btn ghost" id="cacheClear">清空缓存</button>
+      <button class="cb-close" id="cacheClose" title="收起提示" aria-label="收起提示">&times;</button>
     </div>
 
     <!-- ================= 视图一：比分看板 ================= -->
     <section class="view" id="view-board">
       <header class="topbar">
+        <div class="app-name">KPL 比分看板</div>
         <div class="brand">
           <div class="logo">KPL</div>
           <div class="titles">
@@ -63,16 +65,15 @@
           </div>
         </div>
         <div class="topright">
-          <div class="statusline">
-            <span class="dot" id="connDot"></span>
-            <span id="connText">连接中…</span>
-          </div>
           <div class="clock">
             <div class="time" id="clock">--:--:--</div>
-            <div class="next" id="countdown">下次刷新 --s</div>
+            <div class="statusline">
+              <span class="dot" id="connDot"></span>
+              <span id="connText">连接中…</span>
+            </div>
           </div>
           <button id="refreshBtn" class="btn-refresh" title="立即刷新">
-            <span class="ico">⟳</span><span>刷新</span>
+            <span class="ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M20.5 11.5a8.5 8.5 0 1 0-2.4 6.6"/><path d="M20.5 5.5v6h-6"/></svg></span><span>刷新</span>
           </button>
         </div>
       </header>
@@ -129,7 +130,7 @@
       </main>
 
       <footer class="footer">
-        <span>数据来源：玩加赛事 wanplus.cn（赛程/历史/逐小局） + PandaScore（进行中比赛的实时比分） · 收录 2016 年首届 KPL 至今共 77 项赛事 · 进行中比赛每 8 秒刷新</span>
+        <span>数据来源：玩加赛事 wanplus.cn（赛程/历史/逐小局） + PandaScore（进行中比赛的实时比分） · 收录 2016 年首届 KPL 至今共 78 项赛事 · 进行中比赛每 8 秒刷新</span>
         <span id="updatedAt" class="muted">—</span>
       </footer>
     </section>
@@ -148,10 +149,10 @@
   <div class="cap" id="lbCap"></div>
 </div>
 
-<script src="img.js?v=20261007f"></script>
-<script src="store.js?v=20261007f"></script>
-<script src="app.js?v=20261007f"></script>
-<script src="tools.js?v=20261007f"></script>
-<script src="shell.js?v=20261007f"></script>
+<script src="img.js?v=20261230a"></script>
+<script src="store.js?v=20261230a"></script>
+<script src="app.js?v=20261230a"></script>
+<script src="tools.js?v=20261230a"></script>
+<script src="shell.js?v=20261230a"></script>
 </body>
 </html>

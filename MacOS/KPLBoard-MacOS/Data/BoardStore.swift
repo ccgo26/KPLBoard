@@ -13,17 +13,21 @@ actor BoardStore {
 
     // MARK: - 配置（与 server.js 默认一致）
 
-    private let pollMs: TimeInterval = 20_000          // 进行中赛季刷新间隔（毫秒）
-    private let historyMs: TimeInterval = 600_000      // 已结束赛季缓存时长（毫秒）
-    private let rtTTL: TimeInterval = 20               // 实时通道 TTL（秒）
-    // 归档赛季缓存时长（毫秒）。注意：与上面两个常量一样按毫秒声明，
-    // 下方 ttlSeconds(of:) 统一换算成秒使用。原值误写成了「秒」(365*24*3600)，
-    // 走了 /1000 后实际只剩 ~8.76 小时而非一年，导致历史赛事被反复重抓。
+    /// 单位统一为**毫秒**：`ttlOf` 的返回值在使用处（stale 计算）会 `/1000` 转成秒。
+    /// 此前 `archiveTTL` 写成秒（365*24*3600），/1000 后只剩 31 536 秒 ≈ 26 小时，
+    /// 导致历史赛事隔天就被误判为「数据已过期」——而历史数据本身永不变化。
+    private let pollMs: TimeInterval = 20_000        // 进行中赛季刷新间隔
+    private let historyMs: TimeInterval = 600_000    // 已结束赛季缓存时长
+    private let rtTTL: TimeInterval = 20             // 实时通道 TTL（秒，与 at 同口径）
     private let archiveTTL: TimeInterval = 365 * 24 * 3600 * 1000
 
     private var events: [KBEvent] = []
     private var store: [String: Record] = [:]
     private var inFlight: [String: Task<Void, Never>] = [:]
+    /// 赛事最近一次刷新失败的时间戳（用于失败冷却，避免每次 board() 都同步重拉）
+    private var lastFailAt: [String: TimeInterval] = [:]
+    /// 玩加 live 赛程最近一次成功拉取的时间戳（board(force) 的 10s 去重窗口）
+    private var lastWpPullAt: [String: TimeInterval] = [:]
 
     private var kplState = RealtimeState()   // 官方通道
     private var rtState = RealtimeState()    // PandaScore 通道
@@ -113,7 +117,9 @@ actor BoardStore {
         guard let dir = cacheDir else { return }
         let obj: [String: Any] = ["matches": rec.matches.map { $0.dict }, "updatedAt": rec.updatedAt]
         guard let data = try? JSONSerialization.data(withJSONObject: obj) else { return }
-        try? data.write(to: dir.appendingPathComponent("\(id).json"))
+        // .atomic：iPad 多窗口 + 轮询下同一赛季文件可能被并发写入，
+        // 非原子写入交错会产出损坏 JSON（下次 primeCache 静默解析失败）
+        try? data.write(to: dir.appendingPathComponent("\(id).json"), options: .atomic)
     }
 
     /// 从缓存 JSON 还原 Match（只需还原持久字段，decorate 字段运行时重算）
@@ -140,11 +146,6 @@ actor BoardStore {
         return ev.isActive() ? pollMs : historyMs
     }
 
-    /// 把毫秒 TTL 换算成秒（统一口径，避免散落的 /1000 各处不一致）。
-    private func ttlSeconds(_ ev: KBEvent) -> TimeInterval {
-        ttlOf(ev) / 1000
-    }
-
     /// 刷新某赛事。wait=true 时等待完成，否则后台执行。
     func refresh(_ ev: KBEvent, wait: Bool) async {
         await ensureBootstrapped()
@@ -168,12 +169,23 @@ actor BoardStore {
                 for i in matches.indices { matches[i].bo = bo }
             } else {
                 matches = try await WanplusSource.fetchLiveEvent(ev)
+                // 玩加 live 通道只返回「当周」场次（开赛首周仅 3 场），整季赛程缺失。
+                // 官方 getScheduleList 带 seasonid 可一次取全季（2027 春季赛 45 场）：
+                // 用官方补齐赛程骨架（阶段名 / 时间 / BO / 队标），玩加已有场次保留
+                // （它带逐小局 oneScore/twoScore 与 isover/live 标志）。
+                if let sid = KPLStatsSource.seasonId(of: ev.id),
+                   let official = try? await KPLOfficialSource.fetchSeasonSchedule(seasonId: sid),
+                   !official.isEmpty {
+                    matches = Self.mergeSchedule(official: official, wanplus: matches)
+                }
             }
             WanplusSource.sortMatches(&matches)
             if !matches.isEmpty {
                 rec.matches = matches
                 rec.updatedAt = Date().timeIntervalSince1970
                 rec.error = nil
+                lastFailAt.removeValue(forKey: ev.id)
+                lastWpPullAt[ev.id] = Date().timeIntervalSince1970
                 store[ev.id] = rec
                 saveCache(ev.id, rec)
             } else if rec.matches.isEmpty {
@@ -183,7 +195,52 @@ actor BoardStore {
         } catch {
             rec.error = error.localizedDescription
             store[ev.id] = rec
+            lastFailAt[ev.id] = Date().timeIntervalSince1970
         }
+    }
+
+    /// 官方整季赛程 + 玩加 live 场次 → 合并后的赛程。
+    ///
+    /// 以官方骨架为准（整季完整、阶段名/时间/BO/队标齐全），玩加里同一场
+    /// （按「北京日期 + 归一化队名对」匹配，忽略主客顺序）则沿用玩加版本：
+    /// 它带逐小局 `legs` 与 `isover`/`live` 实时标志；官方场次若已开打/结束，
+    /// 用官方的大比分覆盖（官方数字最权威），并置 `realtime` 由实时通道再精修。
+    private static func mergeSchedule(official: [[String: Any]], wanplus: [KBMatch]) -> [KBMatch] {
+        var wpIndex: [String: KBMatch] = [:]
+        for m in wanplus {
+            let key = "\(m.date)|\(normName(m.a.name))|\(normName(m.b.name))"
+            let rev = "\(m.date)|\(normName(m.b.name))|\(normName(m.a.name))"
+            wpIndex[key] = m
+            if wpIndex[rev] == nil { wpIndex[rev] = m }
+        }
+        var out = KPLOfficialSource.matches(fromSeason: official)
+        var used = Set<String>()
+        for i in out.indices {
+            let m = out[i]
+            let key = "\(m.date)|\(normName(m.a.name))|\(normName(m.b.name))"
+            guard let wp = wpIndex[key] else { continue }
+            used.insert(wp.id)
+            var merged = m
+            // 玩加的逐小局与实时状态 + 官方的大比分
+            merged.legs = wp.legs
+            merged.hasVideo = wp.hasVideo
+            merged.liveFlag = wp.liveFlag || m.liveFlag
+            if wp.over { merged.over = true }
+            if m.over || m.liveFlag {
+                merged.a.score = m.a.score
+                merged.b.score = m.b.score
+            } else {
+                merged.a.score = wp.a.score
+                merged.b.score = wp.b.score
+            }
+            if merged.stage.isEmpty { merged.stage = wp.stage }
+            out[i] = merged
+        }
+        // 官方没收录但玩加有的场次（如赛程临时调整）也保留
+        for wp in wanplus where !used.contains(wp.id) {
+            out.append(wp)
+        }
+        return out
     }
 
     // MARK: - 实时通道
@@ -222,39 +279,73 @@ actor BoardStore {
         rtState.at = Date().timeIntervalSince1970
     }
 
-    /// 与 server.js /api/board 一致：首次请求同步等待（最多 6s），之后后台刷新
-    func ensureRealtimeChannels() async {
-        let first = kplState.at == 0 || rtState.at == 0
-        let a = Task { await self.refreshOfficial() }
-        let b = Task { await self.refreshPanda() }
-        if first {
+    /// 与 server.js /api/board 一致：首次请求同步等待（最多 6s），之后后台刷新。
+    /// `force=true`（用户手动刷新）：两条实时通道**无视 20s TTL 立即重打上游**，
+    /// 并且都等完成（各自请求自带 12s 超时兜底）——比赛刚打完时点刷新必须
+    /// 马上看到最终比分，而不是等下一个轮询周期；也不取消任何一条通道，
+    /// 避免把正在成功的通道打成 error 态。
+    func ensureRealtimeChannels(force: Bool = false) async {
+        if force {
+            // 清掉两个通道的去重时间戳，让 refreshOfficial/Panda 的 TTL 检查放行
+            kplState.at = 0
+            rtState.at = 0
+            // 两条通道并发、全部等完（不 cancelAll：取消会让 catch 把成功通道标成失败）
             await withTaskGroup(of: Void.self) { group in
-                group.addTask { await a.value }
-                group.addTask { await b.value }
+                group.addTask { await self.refreshOfficial() }
+                group.addTask { await self.refreshPanda() }
+                await group.waitForAll()
+            }
+            return
+        }
+        // `first` 用「上次成功时间」判定：官方通道成功后 rtState.at 会被写入，
+        // 不再每次都进等待分支（此前因 at 恒为 0 导致每轮都白等）。
+        let first = kplState.at == 0 || rtState.at == 0
+        if first {
+            // 关键：刷新的两个任务必须是 TaskGroup **自己的子任务**。
+            // 此前在外层用 Task 创建再 `await a.value` 作为子任务挂起，
+            // `cancelAll()` 只能取消 group 的子任务、无法取消外层的 a/b，
+            // 结果 6s 上限形同虚设（要等两者各自 12s 超时跑完）。
+            await withTaskGroup(of: Void.self) { group in
+                group.addTask { await self.refreshOfficial() }
+                group.addTask { await self.refreshPanda() }
                 group.addTask { try? await Task.sleep(nanoseconds: 6_000_000_000) }
-                _ = await group.next()
-                group.cancelAll()
+                _ = await group.next()      // 任一完成（含 6s 超时）即继续
+                group.cancelAll()           // 现在才能真正取消未完成的刷新
             }
         } else {
-            await a.value
-            await b.value
+            async let a: Void = refreshOfficial()
+            async let b: Void = refreshPanda()
+            _ = await (a, b)
         }
     }
 
     // MARK: - 看板组装
 
-    func board(eventId: String?, stage: String?) async -> [String: Any] {
+    func board(eventId: String?, stage: String?, force: Bool = false) async -> [String: Any] {
         await ensureBootstrapped()
         let ev = event(by: eventId)
         guard let ev else { return ["ok": false, "error": "无可用赛事"] }
 
         let active = ev.isActive()
-        if active { await ensureRealtimeChannels() }
+        if active { await ensureRealtimeChannels(force: force) }
+
+        // 手动刷新：玩加 live 赛程也重拉一次（isover 标志可能滞后于实时通道）。
+        // 10s 去重窗口：防止用户连点刷新导致整周赛程被反复全量重下；
+        // 时间戳在 performRefresh 成功路径里写，失败不占用窗口。
+        if force, ev.mode == "live",
+           Date().timeIntervalSince1970 - (lastWpPullAt[ev.id] ?? 0) > 10 {
+            await refresh(ev, wait: true)
+        }
 
         let rec = store[ev.id]
-        if rec == nil || rec?.matches.isEmpty == true {
+        // 失败冷却：失败后 matches 仍为空，若不设冷却，之后每次 board() 都会
+        // 走 `wait: true` 同步全量重拉（按周串行 N 个请求）→ 弱网下每进一次
+        // 看板都卡十几秒。这里给失败加 30s 最短重试间隔。
+        let failedRecently = rec.map { $0.error != nil &&
+            Date().timeIntervalSince1970 - lastFailAt[ev.id, default: 0] < 30 } ?? false
+        if (rec == nil || rec?.matches.isEmpty == true) && !failedRecently {
             await refresh(ev, wait: true)
-        } else if active, let r = rec, Date().timeIntervalSince1970 - r.updatedAt > ttlSeconds(ev) {
+        } else if active, let r = rec, Date().timeIntervalSince1970 - r.updatedAt > ttlOf(ev) / 1000 {
             Task { await self.refresh(ev, wait: false) }
         }
 
@@ -282,7 +373,7 @@ actor BoardStore {
             "matches": filtered.map { $0.dict },
             "updatedAt": Int(base.updatedAt * 1000),
             "error": base.error as Any,
-            "stale": (Date().timeIntervalSince1970 - base.updatedAt) > ttlSeconds(ev) * 3,
+            "stale": (Date().timeIntervalSince1970 - base.updatedAt) > ttlOf(ev) / 1000 * 3,
         ]
         if active {
             board["realtime"] = [
@@ -371,5 +462,10 @@ actor BoardStore {
         for ev in events where ev.mode == "live" {
             await refresh(ev, wait: false)
         }
+    }
+
+    /// 读取某赛事的当前缓存记录（供 /api/refresh 返回最新 updatedAt）
+    func cachedRecord(of eventId: String) -> Record? {
+        store[eventId]
     }
 }

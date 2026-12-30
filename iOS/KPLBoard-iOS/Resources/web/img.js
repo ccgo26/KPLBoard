@@ -23,6 +23,7 @@
     'pvp.qq.com',
     'game-1255653016.file.myqcloud.com',
     'static.wanplus.cn',
+    'smhtv-pic.tga.qq.com',
   ];
 
   /* 支持腾讯云 CI 图片处理（imageMogr2/thumbnail）的域名 */

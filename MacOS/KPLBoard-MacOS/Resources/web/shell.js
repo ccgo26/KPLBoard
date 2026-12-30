@@ -246,6 +246,27 @@
     const text = $('#cacheText');
     const time = $('#cacheTime');
 
+    /* 悬浮提示的展开 / 收起：
+     *  - 用户点 × 或 8 秒无操作 → 收成小圆钮（信息仍在，点开即恢复）；
+     *  - 状态等级变化（如掉线、接口异常）→ 自动展开并重新计时；
+     *  - 离线/异常不自动收起（需要用户注意到），但允许手动收。 */
+    const AUTO_COLLAPSE_MS = 8000;
+    let collapsed = false;
+    let lastCls = '';
+    let autoTimer = null;
+
+    const setMin = (v) => {
+      collapsed = v;
+      bar.classList.toggle('is-min', v);
+    };
+    const armAuto = () => {
+      if (autoTimer) clearTimeout(autoTimer);
+      autoTimer = setTimeout(() => {
+        if (bar.classList.contains('offline')) return; // 离线不打扰也要让人看见
+        setMin(true);
+      }, AUTO_COLLAPSE_MS);
+    };
+
     const fmt = (t) =>
       t
         ? new Date(t).toLocaleString('zh-CN', { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hour12: false })
@@ -280,11 +301,14 @@
         show = false; // 一切正常：不打扰
       }
 
-      bar.className = 'cache-bar' + (cls ? ' ' + cls : '');
+      bar.classList.toggle('offline', cls === 'offline');
+      bar.classList.toggle('stale', cls === 'stale');
       bar.hidden = !show;
       if (show) {
         text.textContent = msg;
         time.textContent = served ? `更新于 ${fmt(stats.newest || st.fetchedAt)}` : '';
+        if (cls !== lastCls) { setMin(false); lastCls = cls; } // 状态变了 → 重新展开
+        armAuto();
       }
     };
 
@@ -298,13 +322,21 @@
     window.addEventListener('kpl:status', paint);
     // 后台重验证拿到新数据 → 让当前工具视图用新数据重渲染。
     // 比分看板有自己的刷新定时器，这里不动它，避免与定时器互相触发。
-    let lastDataAt = 0;
+    // 限频改为 trailing debounce：原来判断「距上次成功 < 8s 就 return」是**丢弃**，
+    // 首次渲染后 8s 内到达的 kpl:data 会被静默吞掉（如切梯度榜后改赛季，
+    // coverage 更新触发的 gradient/players 更新被吞 → 视图停在旧中间态）。
+    // 现在改成每次到达都重置定时器，最后一次到达后延迟 8s 再执行，不丢更新。
+    let dataTimer = null;
     window.addEventListener('kpl:data', () => {
       if (current === 'board') return;
-      if (Date.now() - lastDataAt < 8000) return; // 限频，避免频繁重排
       if (!window.KPLTools) return;
-      lastDataAt = Date.now();
-      window.KPLTools.go(current, '');
+      clearTimeout(dataTimer); // 重置等待窗口：只有最后一次更新会被渲染
+      dataTimer = setTimeout(() => {
+        dataTimer = null;
+        if (current === 'board') return;
+        if (!window.KPLTools) return;
+        window.KPLTools.go(current, '', true);
+      }, 8000);
     });
 
     const retry = $('#cacheRetry');
@@ -328,9 +360,19 @@
         location.reload();
       });
 
-    window.KPLStore._ready.then(refreshStats).catch((e) => {
-      try { console.warn('[KPLShell] store init:', e && e.message ? e.message : e); } catch (_) {}
+    // 手动收起（×）：收成小圆钮，状态变化时会重新展开
+    const closeBtn = $('#cacheClose');
+    if (closeBtn)
+      closeBtn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        setMin(true);
+      });
+    // 收起态点击小圆钮 → 展开
+    bar.addEventListener('click', () => {
+      if (collapsed) setMin(false);
     });
+
+    window.KPLStore._ready.then(refreshStats);
     setInterval(refreshStats, 15000);
   }
 
@@ -386,7 +428,16 @@
     });
   }
 
-  window.KPLShell = { setView, NAV, TOOL_IDS };
+  window.KPLShell = {
+    setView,
+    NAV,
+    TOOL_IDS,
+    /// 底栏模块顺序（由原生下发，用于左右滑动切页定位相邻页）
+    tabs: [],
+    setTabs(ids) {
+      window.KPLShell.tabs = (ids || []).slice();
+    },
+  };
 
   if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', boot);
   else boot();

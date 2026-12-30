@@ -60,18 +60,26 @@ actor PatchStore {
             .re("&gt;", ">")
             .re("&quot;", "\"")
             .re("&rarr;|&ndash;|&mdash;", "→")
-        // &#123; 形式的数字实体需按码位还原
+        // &#123; 形式的数字实体需按码位还原。
+        // 原来是「反复 range(of:) + decoded += 」→ 每次都从 idx 重新扫描剩余串、
+        // 且 += 是 O(n) 拷贝，长公告（几十 KB、几百个实体）呈 O(n²)。
+        // 改为一次正则遍历 + 一次性拼接。
         let out = marked
         var decoded = ""
+        decoded.reserveCapacity(out.utf8.count)
         var idx = out.startIndex
-        while let r = out.range(of: #"&#(\d+);"#, options: .regularExpression, range: idx..<out.endIndex) {
-            decoded += out[idx..<r.lowerBound]
-            let numStr = out[r]
-            let digits = numStr.dropFirst(2).dropLast()
-            if let code = UInt32(digits), let scalar = Unicode.Scalar(code) {
-                decoded += String(Character(scalar))
+        let entity = try? NSRegularExpression(pattern: #"&#(\d+);"#)
+        let nsRange = NSRange(out.startIndex..., in: out)
+        if let entity {
+            for m in entity.matches(in: out, range: nsRange) {
+                guard let full = Range(m.range, in: out),
+                      let g = Range(m.range(at: 1), in: out) else { continue }
+                decoded += out[idx..<full.lowerBound]
+                if let code = UInt32(out[g]), let scalar = Unicode.Scalar(code) {
+                    decoded.append(Character(scalar))
+                }
+                idx = full.upperBound
             }
-            idx = r.upperBound
         }
         decoded += out[idx...]
         return decoded.components(separatedBy: "\n")
@@ -193,7 +201,11 @@ actor PatchStore {
        4. 若正文里没有显式标题，退化为「行首命中实体名」的扫描
      */
     private func parseContent(_ html: String) -> [[String: Any]] {
-        let blocks = htmlToBlocks(html)
+        parseContent(blocks: htmlToBlocks(html))
+    }
+
+    /// 接受已解析好的 blocks，避免调用方重复解析同一篇 HTML。
+    private func parseContent(blocks: [String]) -> [[String: Any]] {
         let dict = loadDict()
         var out: [[String: Any]] = []
         var seen = Set<String>()
@@ -293,12 +305,15 @@ actor PatchStore {
 
     // MARK: - 对外接口
 
-    /// 官网公告列表
-    func newsList(page: Int = 1, pageSize: Int = 20) async throws -> [String: Any] {
+    /// 官网公告列表。
+    /// `force=true`：绕过内嵌磁盘缓存直打上游（用户点「立即同步 / 刷新」时必须
+    /// 能看到最新公告——否则 30 分钟 TTL 内 feed 每次返回完全相同的 JSON，
+    /// 前端缓存层 revalidate 判定「内容无变化」不派发更新，页面就永远停在旧数据上）。
+    func newsList(page: Int = 1, pageSize: Int = 20, force: Bool = false) async throws -> [String: Any] {
         let page = max(1, page)
         let pageSize = min(50, max(1, pageSize))
         let cacheName = "patch-list-\(page)-\(pageSize).json"
-        if let cached = ToolsCache.getForPatch(cacheName, ttlMs: Self.ttlList) as? [String: Any] {
+        if !force, let cached = ToolsCache.getForPatch(cacheName, ttlMs: Self.ttlList) as? [String: Any] {
             var o = cached; o["cached"] = true; return o
         }
         let url = "\(Self.listApi)?p0=\(Self.gameId)&p1=searchNewsKeywordsList&page=\(page)&pagesize=\(pageSize)" +
@@ -308,9 +323,13 @@ actor PatchStore {
         let result = msg["result"] as? [Any] ?? []
         let items: [[String: Any]] = result.compactMap { x -> [String: Any]? in
             guard let d = x as? [String: Any] else { return nil }
-            // 原代码三目两分支完全相同（死代码），这里改成真正的回退：
-            // 优先 iNewsId，缺失时回退到上游的 id 字段。
-            let id = ToolsUtil.str(d["iNewsId"]).isEmpty ? ToolsUtil.str(d["id"]) : ToolsUtil.str(d["iNewsId"])
+            // 原来是 `iNewsId` 与 `iNewsId` 两个分支完全相同（复制粘贴 bug），
+            // 导致 iNewsId 缺失时拿到空 id → url 变成 tid=（死链），
+            // 且被 feed() 的 !isEmpty 过滤悄悄丢弃、用户看到公告条数变少。
+            // 改为按优先级回退：iNewsId → id → sIdxTime。
+            let id = ToolsUtil.str(d["iNewsId"]).isEmpty
+                ? (ToolsUtil.str(d["id"]).isEmpty ? ToolsUtil.str(d["sIdxTime"]) : ToolsUtil.str(d["id"]))
+                : ToolsUtil.str(d["iNewsId"])
             let title = ToolsUtil.str(d["sTitle"]).trimmingCharacters(in: .whitespaces)
             let covers = (d["sCoverList"] as? [Any])?.compactMap { $0 as? [String: Any] } ?? []
             var cover = ToolsUtil.str(covers.first?["url"])
@@ -343,12 +362,12 @@ actor PatchStore {
         var o = data; o["cached"] = false; return o
     }
 
-    /// 官网公告正文（含结构化调整条目）
-    func newsDetail(_ id: String) async throws -> [String: Any] {
+    /// 官网公告正文（含结构化调整条目）。`force=true` 绕过内嵌磁盘缓存（同 newsList）。
+    func newsDetail(_ id: String, force: Bool = false) async throws -> [String: Any] {
         let key = id.trimmingCharacters(in: .whitespaces)
         guard !key.isEmpty, key.allSatisfy({ $0.isNumber }) else { throw Net.NetError.upstream("公告 id 非法") }
         let cacheName = "patch-detail-\(key).json"
-        if let cached = ToolsCache.getForPatch(cacheName, ttlMs: Self.ttlDetail) as? [String: Any] {
+        if !force, let cached = ToolsCache.getForPatch(cacheName, ttlMs: Self.ttlDetail) as? [String: Any] {
             var o = cached; o["cached"] = true; return o
         }
         let url = "\(Self.detailApi)?p0=\(Self.gameId)&source=web_pc&id=\(key)"
@@ -356,6 +375,9 @@ actor PatchStore {
         let m = j["msg"] as? [String: Any] ?? [:]
         let title = ToolsUtil.str(m["sTitle"]).trimmingCharacters(in: .whitespaces)
         let content = ToolsUtil.str(m["sContent"])
+        // 解析一次复用：htmlToBlocks 是重活（11 条正则），
+        // 此前 parseContent 内部调一次、下面又调一次 → 同一篇 HTML 解析两遍。
+        let blocks = htmlToBlocks(content)
         let data: [String: Any] = [
             "ok": true,
             "id": key,
@@ -366,20 +388,24 @@ actor PatchStore {
             "url": Self.newsUrl(key),
             "patch": test(Self.patchRe, title),
             "kinds": kindOfTitle(title),
-            "changes": parseContent(content),
-            "text": htmlToBlocks(content).map { stripTags($0) },
+            // 原先这里对同一篇 HTML 解析了**两遍**：parseContent 内部已调
+            // htmlToBlocks，下面又调一次。htmlToBlocks 是 11 次正则替换的重活，
+            // feed() 默认 8 条 → 16 遍。改为解析一次、两处复用。
+            "changes": parseContent(blocks: blocks),
+            "text": blocks.map { stripTags($0) },
             "updatedAt": Int(Date().timeIntervalSince1970 * 1000),
         ]
         ToolsCache.set(cacheName, data)
         var o = data; o["cached"] = false; return o
     }
 
-    /// 版本动态总览：最近 N 条更新公告 + 合并后的调整条目
-    func feed(limit: Int = 8, scan: Int? = nil) async throws -> [String: Any] {
+    /// 版本动态总览：最近 N 条更新公告 + 合并后的调整条目。
+    /// `force=true`：整条链路（列表 + 详情）都绕过内嵌缓存。
+    func feed(limit: Int = 8, scan: Int? = nil, force: Bool = false) async throws -> [String: Any] {
         let limit = min(30, max(1, limit))
         let scan = min(60, max(limit * 2, scan ?? 30))
 
-        let list = try await newsList(page: 1, pageSize: scan)
+        let list = try await newsList(page: 1, pageSize: scan, force: force)
         let items = list["items"] as? [Any] ?? []
         let notes = items.compactMap { $0 as? [String: Any] }
             .filter { ($0["patch"] as? Bool) == true && !ToolsUtil.str($0["id"]).isEmpty }
@@ -388,7 +414,7 @@ actor PatchStore {
         var changes: [[String: Any]] = []
         var perNote: [[String: Any]] = []
         for n in notes {
-            let d = try? await newsDetail(ToolsUtil.str(n["id"]))
+            let d = try? await newsDetail(ToolsUtil.str(n["id"]), force: force)
             let cs = d?["changes"] as? [[String: Any]] ?? []
             perNote.append([
                 "id": ToolsUtil.str(n["id"]),
@@ -447,10 +473,10 @@ actor PatchStore {
     }
 
     /// 把最新调整按实体名索引，供英雄 / 装备 / 铭文详情展示「近期调整」
-    func changesByName() async throws -> [String: Any] {
+    func changesByName(force: Bool = false) async throws -> [String: Any] {
         let key = "patch-changes.json"
-        if let cached = ToolsCache.getForPatch(key, ttlMs: Self.ttlList) as? [String: Any] { return cached }
-        let f = try await feed(limit: 8)
+        if !force, let cached = ToolsCache.getForPatch(key, ttlMs: Self.ttlList) as? [String: Any] { return cached }
+        let f = try await feed(limit: 8, force: force)
         var map: [String: Any] = [:]
         for c in f["changes"] as? [[String: Any]] ?? [] {
             map["\(ToolsUtil.str(c["kind"])):\(ToolsUtil.str(c["name"]))"] = c
@@ -460,7 +486,10 @@ actor PatchStore {
         return data
     }
 
-    /// 手动同步（清空缓存后重新抓取）
+    /// 手动同步（清空缓存后重新抓取）。
+    /// feed(force: true)：refresh 已删光缓存文件，抓取时也不再命中任何内嵌缓存；
+    /// 此前 feed 不带 force 时虽有删缓存兜底，但 seed 目录（安装包内只读）里的
+    /// 同名条目仍可能被 getForPatch 命中——force 一并绕过，保证同步后一定是最新数据。
     func refresh() async throws -> [String: Any] {
         guard let dir = ToolsCache.writeDir else {
             return ["ok": false, "error": "未配置可写缓存目录，无法落盘缓存"]
@@ -477,7 +506,7 @@ actor PatchStore {
         // 磁盘缓存已清空：英雄/装备/铭文实体字典是按旧缓存建的，必须重建，
         // 否则「立即同步」后新公告的实体对齐仍用旧英雄名。
         dictCache = nil
-        let f = try await feed(limit: 8)
+        let f = try await feed(limit: 8, force: true)
         return ["ok": true, "removed": removed,
                 "updatedAt": f["updatedAt"] ?? 0,
                 "notes": (f["notes"] as? [Any])?.count ?? 0,
@@ -489,22 +518,26 @@ actor PatchStore {
 // MARK: - String 正则替换糖
 
 private extension String {
-    /// 大小写不敏感的正则替换（对齐 JS 的 /…/gi）。编译后的正则按模式缓存，避免热路径重复编译。
-    private static let lock = NSLock()
-    private static var cache: [String: NSRegularExpression] = [:]
-
+    /// 大小写不敏感的正则替换（对齐 JS 的 /…/gi）。
+    /// 正则**按 pattern 缓存**：htmlToBlocks 有 11 条规则、newsDetail 还会跑两遍，
+    /// feed() 默认 8 条公告 ≈ 176 次编译。NSRegularExpression 编译代价不低，
+    /// 缓存后只在首次命中时编译一次。
     func re(_ pattern: String, _ with: String) -> String {
-        let regex: NSRegularExpression
-        String.lock.lock()
-        if let hit = String.cache[pattern] { regex = hit; String.lock.unlock() }
-        else {
-            String.lock.unlock()
-            guard let re = try? NSRegularExpression(pattern: pattern, options: .caseInsensitive) else { return self }
-            String.lock.lock()
-            String.cache[pattern] = re
-            String.lock.unlock()
-            regex = re
-        }
+        guard let regex = Self.cachedRegex(pattern) else { return self }
         return regex.stringByReplacingMatches(in: self, range: NSRange(startIndex..., in: self), withTemplate: with)
+    }
+
+    private static let regexCacheLock = NSLock()
+    private static var regexCache: [String: NSRegularExpression] = [:]
+
+    private static func cachedRegex(_ pattern: String) -> NSRegularExpression? {
+        regexCacheLock.lock()
+        if let hit = regexCache[pattern] { regexCacheLock.unlock(); return hit }
+        regexCacheLock.unlock()
+        guard let made = try? NSRegularExpression(pattern: pattern, options: .caseInsensitive) else { return nil }
+        regexCacheLock.lock()
+        regexCache[pattern] = made
+        regexCacheLock.unlock()
+        return made
     }
 }

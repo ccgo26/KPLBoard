@@ -63,7 +63,7 @@
   ];
   const TTL_DEFAULT = 5 * 60e3;
 
-  const VOLATILE = ['t', '_', '_t', 'timestamp', 'nocache'];
+  const VOLATILE = ['t', '_', '_t', 'timestamp', 'nocache', '_f'];
 
   const status = {
     online: typeof navigator === 'undefined' ? true : navigator.onLine !== false,
@@ -309,7 +309,18 @@
   }
 
   /* ---------------- 网络 ---------------- */
-  async function fetchJson(path) {
+  /* 强制刷新只走 URL 上的 &_f=1（_f 在 VOLATILE 里，不进缓存键）：
+   * Swift 侧（KPLSchemeHandler.handleAPI）据此绕过 BoardStore 20s 实时 TTL /
+   * PatchStore 内嵌缓存，用户手动刷新能立刻拿到最新比分。
+   * ⚠️ 不能在这里给 fetch 加自定义头（X-KPL-Force）：macOS 的 WKWebView 自定义
+   * scheme（kplboard://）下，带自定义请求头的 fetch 会卡在预检上永不返回——
+   * 表现为首屏一直「连接中…」。（iOS 端保留头，此端只用参数通道。） */
+  function forcePath(path, force) {
+    if (!force) return path;
+    if (/[?&]_f=1(&|$)/.test(path)) return path;
+    return path + (path.includes('?') ? '&' : '?') + '_f=1';
+  }
+  async function fetchJson(path, force) {
     const res = await fetch(path, { cache: 'no-store' });
     let json = null;
     try {
@@ -388,10 +399,10 @@
       return rec.v;
     }
 
-    // 无缓存 / 强制刷新 → 走网络
+    // 无缓存 / 强制刷新 → 走网络（force 时 URL 追加 &_f=1，见 forcePath 注释）
     if (!status.online && rec) return rec.v;
     try {
-      const json = await fetchJson(path);
+      const json = await fetchJson(forcePath(path, opt.force), true);
       if (canCache) {
         await rawPut({ k: key, v: json, at: Date.now(), n: 1 });
         pruneOnce();

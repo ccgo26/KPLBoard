@@ -47,7 +47,7 @@ enum KPLTime {
     }
 
     /// Unix 秒 → 北京日期键 yyyyMMdd。实时源（官方 start_timestamp /
-    /// PandaScore date）都要靠它换算成与赛程一致的日期，再按「队名+日期」配对。
+    /// PandaScore date）都要靠它换算成与赛程一致的日期，供 Aggregator 按天配准。
     static func dateKey(ofUnixSec unixSec: Int) -> String {
         guard unixSec > 0 else { return "" }
         let c = bjCalendar
@@ -110,8 +110,15 @@ struct KBEvent: Codable {
     func isActive() -> Bool {
         guard mode == "live", let s = start, let e = end else { return false }
         let t = KPLTime.todayKey()
-        return t >= s.replacingOccurrences(of: "-", with: "")
-            && t <= e.replacingOccurrences(of: "-", with: "")
+        // 归一化为纯数字 yyyymmdd：events.json 目前是 `yyyy-MM-dd`，
+        // 但若写成 `2026/10/02` 之类，原来的 `replacingOccurrences(of: "-")`
+        // 会留下斜杠 → 字符串比较失效 → 赛事被永久当成「已结束」。
+        let norm = { (v: String) -> String in
+            v.filter { $0.isNumber }
+        }
+        let sn = norm(s), en = norm(e)
+        guard sn.count == 8, en.count == 8 else { return false }
+        return t >= sn && t <= en
     }
 }
 
@@ -191,7 +198,8 @@ struct RealtimeEntry {
     /// 开赛时刻换算出的北京日期键 yyyyMMdd。
     /// KPL 年度总决赛这类赛制里同一对战队会在不同阶段多次交手
     /// （如 重庆狼队 vs 深圳DYG 既有 10-16 擂台赛也有 10-20 突围赛），
-    /// 只按队名配准会把旧比赛的结果盖到新比赛上。
+    /// 只按队名配准时，上游按时间正序返回、后写入的条目会覆盖先写入的，
+    /// 旧比赛的结果就被盖到新比赛上。Aggregator 靠它按「队名+日期」配对。
     var dateKey: String = ""
 }
 

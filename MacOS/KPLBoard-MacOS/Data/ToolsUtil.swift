@@ -5,10 +5,22 @@ enum ToolsUtil {
 
     // MARK: - 数值
 
+    /// 去掉百分号等装饰字符（种子数据里 `goldPercent: "20.3%"` 这类值是真实存在的）。
+    /// 此前 `Double("26.5%")` 返回 nil → dbl 静默返回 0，所有百分数统计全部失真。
+    private static func numericString(_ s: String) -> Double? {
+        let t = s.trimmingCharacters(in: .whitespacesAndNewlines)
+        if t.isEmpty { return nil }
+        if let d = Double(t) { return d }
+        // 去掉 % / 千分位逗号 / 全角逗号后再试
+        let stripped = t.trimmingCharacters(in: CharacterSet(charactersIn: "%，,"))
+        if let d = Double(stripped) { return d }
+        return nil
+    }
+
     /// 任意 JSON 值 → Double（'26.5%' / 0.265 / '12' / nil 都能吃）
     static func dbl(_ v: Any?) -> Double {
         if let n = v as? NSNumber { return n.doubleValue }
-        if let s = v as? String { return Double(s.trimmingCharacters(in: .whitespaces)) ?? 0 }
+        if let s = v as? String { return numericString(s) ?? 0 }
         if let d = v as? Double { return d }
         if let i = v as? Int { return Double(i) }
         return 0
@@ -18,11 +30,7 @@ enum ToolsUtil {
     static func dblOpt(_ v: Any?) -> Double? {
         if v == nil { return nil }
         if v is NSNull { return nil }
-        if let s = v as? String {
-            let t = s.trimmingCharacters(in: .whitespaces)
-            if t.isEmpty { return nil }
-            return Double(t)
-        }
+        if let s = v as? String { return numericString(s) }
         return dbl(v)
     }
 
@@ -86,28 +94,24 @@ enum ToolsUtil {
             .filter { !$0.isEmpty }
     }
 
-    // MARK: - 正则缓存
-
-    /// NSRegularExpression 编译很贵：stripHtml / htmlLines 在几百条数据的循环里每次都重编译
-    /// 5~6 条正则，这里按「模式 + 是否忽略大小写」缓存一份，避免重复编译。
-    private static let reLock = NSLock()
+    /// 正则按 pattern 缓存。这些 helper 在热路径上被逐行/逐条调用
+    /// （如 collapse 在 htmlLines 里逐行跑），每次新建 NSRegularExpression 编译开销明显。
+    private static let reCacheLock = NSLock()
     private static var reCache: [String: NSRegularExpression] = [:]
 
-    private static func cachedRegex(_ pattern: String, caseInsensitive: Bool = false) -> NSRegularExpression? {
-        let key = (caseInsensitive ? "i:" : "") + pattern
-        reLock.lock()
-        if let hit = reCache[key] { reLock.unlock(); return hit }
-        reLock.unlock()
-        guard let re = try? NSRegularExpression(pattern: pattern,
-                                                options: caseInsensitive ? .caseInsensitive : []) else { return nil }
-        reLock.lock()
-        reCache[key] = re
-        reLock.unlock()
-        return re
+    private static func cachedRE(_ pattern: String) -> NSRegularExpression? {
+        reCacheLock.lock()
+        if let hit = reCache[pattern] { reCacheLock.unlock(); return hit }
+        reCacheLock.unlock()
+        guard let made = try? NSRegularExpression(pattern: pattern, options: .caseInsensitive) else { return nil }
+        reCacheLock.lock()
+        reCache[pattern] = made
+        reCacheLock.unlock()
+        return made
     }
 
     private static func replace(_ s: String, _ pattern: String, _ with: String) -> String {
-        guard let re = cachedRegex(pattern, caseInsensitive: true) else { return s }
+        guard let re = cachedRE(pattern) else { return s }
         return re.stringByReplacingMatches(in: s,
                                            range: NSRange(s.startIndex..., in: s),
                                            withTemplate: with)
@@ -115,7 +119,7 @@ enum ToolsUtil {
 
     /// 连续空白折叠为一个空格并去首尾
     static func collapse(_ s: String) -> String {
-        guard let re = cachedRegex(#"\s+"#) else { return s }
+        guard let re = cachedRE(#"\s+"#) else { return s }
         return re.stringByReplacingMatches(in: s, range: NSRange(s.startIndex..., in: s), withTemplate: " ")
             .trimmingCharacters(in: .whitespacesAndNewlines)
     }
@@ -177,7 +181,7 @@ enum ToolsUtil {
 
     /// 返回第一个捕获组
     static func firstMatch(_ s: String, _ pattern: String) -> String? {
-        guard let re = cachedRegex(pattern) else { return nil }
+        guard let re = try? NSRegularExpression(pattern: pattern) else { return nil }
         guard let m = re.firstMatch(in: s, range: NSRange(s.startIndex..., in: s)),
               m.numberOfRanges > 1,
               let r = Range(m.range(at: 1), in: s) else { return nil }
@@ -186,7 +190,7 @@ enum ToolsUtil {
 
     /// 返回整段匹配（对应 JS 的 `String.match(re)[0]`）
     static func firstMatchWhole(_ s: String, _ pattern: String) -> String? {
-        guard let re = cachedRegex(pattern) else { return nil }
+        guard let re = try? NSRegularExpression(pattern: pattern) else { return nil }
         guard let m = re.firstMatch(in: s, range: NSRange(s.startIndex..., in: s)),
               let r = Range(m.range, in: s) else { return nil }
         return String(s[r])
@@ -194,7 +198,7 @@ enum ToolsUtil {
 
     /// 全局匹配：每个匹配返回「整段 + 各捕获组」
     static func allMatches(_ s: String, _ pattern: String) -> [[String]] {
-        guard let re = cachedRegex(pattern) else { return [] }
+        guard let re = try? NSRegularExpression(pattern: pattern) else { return [] }
         let ns = s as NSString
         var out: [[String]] = []
         for m in re.matches(in: s, range: NSRange(s.startIndex..., in: s)) {
@@ -209,7 +213,7 @@ enum ToolsUtil {
 
     /// 是否匹配
     static func test(_ s: String, _ pattern: String) -> Bool {
-        guard let re = cachedRegex(pattern) else { return false }
+        guard let re = try? NSRegularExpression(pattern: pattern) else { return false }
         return re.firstMatch(in: s, range: NSRange(s.startIndex..., in: s)) != nil
     }
 
@@ -261,10 +265,10 @@ enum ToolsUtil {
 
     // MARK: - 排序
 
-    /// 中文排序用的 zh_CN Locale 只需创建一次，避免每次比较都重建（热路径上 O(n log n) 个）。
+    /// 中文字符串比较（对齐 JS 的 localeCompare(_, 'zh') —— ICU 中文排序）。
+    /// Locale 构造开销不小，排序里会调用 O(n log n) 次，缓存为静态常量。
     private static let zhLocale = Locale(identifier: "zh_CN")
 
-    /// 中文字符串比较（对齐 JS 的 localeCompare(_, 'zh') —— ICU 中文排序）
     static func zhCompare(_ a: String, _ b: String) -> Bool {
         a.compare(b, options: [], range: nil, locale: zhLocale) == .orderedAscending
     }

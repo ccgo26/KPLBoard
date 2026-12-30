@@ -167,6 +167,14 @@ enum Aggregator {
                             matches[i].a.score = dA
                             matches[i].b.score = dB
                             matches[i].scoreFromLegs = true
+                            // 比分被小局推正后，状态必须跟着重判：
+                            // 官方 list 接口更新慢时会给「已 3:1 但状态仍 live」的滞后数据，
+                            // 若不在这里补判，比赛打完了卡片却一直显示 LIVE。
+                            let need = rr.bestOf > 0 ? Int(ceil(Double(rr.bestOf) / 2.0)) : 0
+                            if need > 0 && max(dA, dB) >= need {
+                                matches[i].over = true
+                                matches[i].liveFlag = false
+                            }
                         }
                     }
                 }
@@ -208,11 +216,21 @@ enum Aggregator {
                 let parts = matches[i].time.split(separator: ":").map { Int($0) ?? 0 }
                 let hh = parts.first ?? 0
                 let mm = parts.count > 1 ? parts[1] : 0
-                if matches[i].date < t {
-                    status = "finished"
-                } else if matches[i].date == t && nowMin >= hh * 60 + mm {
-                    status = "live"
+                // 缺少 date / time 时**不要**靠时间推断：
+                // · date 为空时 `"" < t` 恒真 → 被判成 finished，0-0 的比赛
+                //   也会被计入积分榜（与 buildStandings 联动出脏数据）；
+                // · time 为空时 hh/mm 都解析成 0 → `nowMin >= 0` 恒真 →
+                //   当天任何无时间的比赛都被标成「进行中」。
+                // 两种情况都保留 upcoming，等上游给出明确状态。
+                let d = matches[i].date
+                if d.count == 8, !matches[i].time.isEmpty {
+                    if d < t {
+                        status = "finished"
+                    } else if d == t && nowMin >= hh * 60 + mm {
+                        status = "live"
+                    }
                 }
+                // date/time 缺失时保持 upcoming，不做时间推断
             }
             matches[i].status = status
             matches[i].isToday = matches[i].date == t
@@ -293,21 +311,30 @@ enum Aggregator {
 
     private static func buildStandings(_ matches: [KBMatch]) -> [Row] {
         var table: [String: Row] = [:]
+        /// 队伍键：id 为空时回退到 name。
+        /// 根因：WanplusSource 在队标正则匹配不到时 id 会是空串 ""，
+        /// 所有无 id 的队伍会塌缩成同一个键 → 积分榜变成唯一一行垃圾数据；
+        /// 且 A/B 同键时 `table[A.id] = A` 随后被 `table[B.id] = B` 覆盖，
+        /// 导致 matches 只加 1、胜负与积分写反。
+        func key(of team: TeamSide) -> String {
+            team.id.isEmpty ? "name:\(team.name)" : team.id
+        }
         func ensure(_ team: TeamSide) -> Row {
-            // 队标 id 为空（archive 通道解析不到 / 未确定对阵）时必须用「id:name」兜底，
-            // 否则所有 id 为空的两队会挤进同一行互相覆盖、场次/积分翻倍。
-            let key = team.id.isEmpty ? "name:\(team.name)" : "id:\(team.id)"
-            if table[key] == nil {
-                table[key] = Row(id: key, name: team.name, icon: team.icon)
+            let k = key(of: team)
+            if table[k] == nil {
+                table[k] = Row(id: team.id, name: team.name, icon: team.icon)
             }
-            return table[key]!
+            return table[k]!
         }
 
         for m in matches {
+            // 跳过未定对阵：WanplusSource.normalize 把空名字兜底成「待定」，
+            // 所以 `!name.isEmpty` 永远为真、形同虚设，必须显式排除「待定」。
             guard m.status == "finished",
                   !m.a.name.isEmpty, !m.b.name.isEmpty,
                   !Self.placeholderTeams.contains(m.a.name),
-                  !Self.placeholderTeams.contains(m.b.name) else { continue }
+                  !Self.placeholderTeams.contains(m.b.name),
+                  m.a.name != m.b.name else { continue }
             var A = ensure(m.a)
             var B = ensure(m.b)
             A.matches += 1; B.matches += 1
@@ -326,8 +353,9 @@ enum Aggregator {
                 A.form.append(["r": "D", "vs": B.name, "score": "\(m.a.score)-\(m.b.score)"])
                 B.form.append(["r": "D", "vs": A.name, "score": "\(m.b.score)-\(m.a.score)"])
             }
-            table[A.id] = A
-            table[B.id] = B
+            // 写回必须用同一个 key，否则 ensure 与写回键不一致会产生幽灵行
+            table[key(of: m.a)] = A
+            table[key(of: m.b)] = B
         }
         return Array(table.values)
     }

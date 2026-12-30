@@ -1,6 +1,25 @@
 {
  "events": [
   {
+   "id": "1214",
+   "name": "2027KPL春季赛",
+   "year": 2027,
+   "category": "联赛",
+   "mode": "live",
+   "start": "2026-12-30",
+   "end": "2027-04-03",
+   "catOrder": 0,
+   "grouped": false,
+   "short": "KPL春季赛",
+   "stages": [
+    {
+     "id": "4148",
+     "name": "常规赛第一轮",
+     "way": 3
+    }
+   ]
+  },
+  {
    "id": "1167",
    "name": "2026KPL春季赛",
    "year": 2026,

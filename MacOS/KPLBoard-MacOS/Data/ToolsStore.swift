@@ -949,8 +949,20 @@ actor ToolsStore {
         if let cached = ToolsCache.get(key, ttlMs: Self.ttlStats) as? [Any], !cached.isEmpty { return cached }
         return try await withStaleFallback(key, {
             let rows = try await self.wpStatsAll(eid, "team")
-            let out: [[String: Any]] = rows.filter { !ToolsUtil.str($0["teamname"]).isEmpty }
-                .map { r -> [String: Any] in
+            /* 去重：分页期间上游数据变化会产生重复行（与 players() 同语义），
+               不去重会让战绩榜出现重复战队、样本数虚高。按 teamid 去重，
+               id 为空时退回「名字」键。 */
+            var uniq: [[String: Any]] = []
+            var seen = Set<String>()
+            for r in rows {
+                let name = ToolsUtil.str(r["teamname"])
+                if name.isEmpty { continue }
+                let k = ToolsUtil.str(r["teamid"]).isEmpty ? "name:\(name)" : ToolsUtil.str(r["teamid"])
+                if seen.contains(k) { continue }
+                seen.insert(k)
+                uniq.append(r)
+            }
+            let out: [[String: Any]] = uniq.map { r -> [String: Any] in
                     ["id": ToolsUtil.str(r["teamid"]),
                      "name": ToolsUtil.str(r["teamname"]),
                      "games": ToolsUtil.int(r["appearedTimes"]),

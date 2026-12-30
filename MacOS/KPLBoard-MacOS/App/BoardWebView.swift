@@ -45,9 +45,20 @@ final class WebViewModel: ObservableObject {
         }
     }
 
-    /// 刷新：前端暴露的 window.KPLBoardRefresh()
+    /// 刷新：按当前页面分流——
+    /// · 比分看板：KPLBoardRefresh(true) 强制走网络（URL 带 _f=1，Swift 侧绕过实时 TTL）；
+    /// · 工具页：触发页头右上角的刷新按钮（tools.js 内统一处理重验证 + 重渲染）。
     func refresh() {
-        webView?.evaluateJavaScript("KPLBoardRefresh()") { _, err in
+        let js = """
+        (function(){
+          if (document.querySelector('#view-tool.on')) {
+            var b = document.querySelector('.page-head .head-refresh');
+            if (b) { b.click(); return; }
+          }
+          if (window.KPLBoardRefresh) KPLBoardRefresh(true);
+        })();
+        """
+        webView?.evaluateJavaScript(js) { _, err in
             if let err { print("[KPL] refresh 失败: \(err.localizedDescription)") }
         }
     }
@@ -142,6 +153,10 @@ struct BoardWebView: NSViewRepresentable {
         func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
             Task { @MainActor in
                 model.isLoading = false
+                // 页面重载完成：旧一次加载的 scheme task 都已被 WebKit stop，
+                // 清空「已停止」记录——避免集合无界增长，也避免释放后的
+                // ObjectIdentifier 地址被复用时把新 task 误判成已停止。
+                handler?.resetStopped()
                 // 页面就绪后重放布局模式与导航栏显隐（首帧注入时 document.body 还不存在）
                 model.applyShellState()
             }

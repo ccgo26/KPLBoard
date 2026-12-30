@@ -40,7 +40,7 @@ enum KPLOfficialSource {
                 legs: [], // 官方列表接口不含逐小局胜方，由 PandaScore 通道补充
                 // 官方时间戳是 Unix 秒（UTC，可能是字符串），换算成北京日期键，
                 // 供 Aggregator 按「队名+日期」配准
-                dateKey: KPLTime.dateKey(ofUnixSec: m.num("start_timestamp"))
+                dateKey: KPLTime.dateKey(ofUnixSec: m.epoch("start_timestamp"))
             )
             if status == "live" {
                 liveIdx.append(entries.count)
@@ -92,5 +92,62 @@ enum KPLOfficialSource {
             }
         }
         return entries
+    }
+
+    // MARK: - 按赛季拉取完整赛程（补齐玩加 live 通道的「只返回当周」缺口）
+
+    /// 官方 `getScheduleList` 带 `seasonid` 可一次取到整季场次
+    /// （实测 2027 春季赛 `KPL2027S1` 共 45 场，而玩加 live 通道开赛当周只返回 3 场）。
+    /// 返回值保持官方原始字典，字段：scheduleid / seasonid / stageid / stage_name /
+    /// start_timestamp / team_a_* / team_b_* / bo_total / schedule_status。
+    static func fetchSeasonSchedule(seasonId: String, pageSize: Int = 200) async throws -> [[String: Any]] {
+        let obj = try await Net.postJSON(
+            endpoint,
+            body: ["seasonid": seasonId, "direction": 1,
+                   "pivot_scheduleid": "", "page_size": pageSize],
+            headers: ["Origin": "https://kpl.qq.com", "Referer": "https://kpl.qq.com/"]
+        )
+        if let r = obj["result"] as? NSNumber, r.intValue != 0 {
+            throw Net.NetError.upstream((obj["msg"] as? String) ?? "官方源数据异常")
+        }
+        let list = (obj["data"] as? [String: Any])?["list"] as? [[String: Any]] ?? []
+        return list.filter { ToolsUtil.str($0["seasonid"]) == seasonId }
+    }
+
+    /// 官方赛程 → 内部 KBMatch（用于合并进看板；队标用官方 logo，无 logo 时按队名兜底为空）
+    static func matches(fromSeason list: [[String: Any]]) -> [KBMatch] {
+        var out: [KBMatch] = []
+        let dateFmt = DateFormatter()
+        dateFmt.locale = Locale(identifier: "zh_CN")
+        dateFmt.timeZone = KPLTime.tz
+        dateFmt.dateFormat = "HH:mm"
+        for m in list {
+            let cnA = ToolsUtil.str(m["team_a_name"])
+            let cnB = ToolsUtil.str(m["team_b_name"])
+            guard !cnA.isEmpty, !cnB.isEmpty else { continue }
+            let sec = m.epoch("start_timestamp")
+            guard sec > 0 else { continue }
+            let dateKey = KPLTime.dateKey(ofUnixSec: sec)          // yyyyMMdd
+            let time = dateFmt.string(from: Date(timeIntervalSince1970: TimeInterval(sec)))
+            let status = statusMap[m.num("schedule_status")] ?? "scheduled"
+            let over = status == "completed"
+            out.append(KBMatch(
+                id: ToolsUtil.str(m["scheduleid"]),
+                date: dateKey,
+                dateLabel: dateKey.count == 8 ? "\(dateKey.suffix(4).prefix(2))-\(dateKey.suffix(2))" : "",
+                time: time,
+                stage: ToolsUtil.str(m["stage_name"]),
+                bo: m.num("bo_total"),
+                over: over,
+                liveFlag: status == "live",
+                hasVideo: false,
+                a: TeamSide(id: ToolsUtil.str(m["team_a_id"]), name: cnA,
+                            icon: ToolsUtil.str(m["team_a_logo"]), score: m.num("team_a_score")),
+                b: TeamSide(id: ToolsUtil.str(m["team_b_id"]), name: cnB,
+                            icon: ToolsUtil.str(m["team_b_logo"]), score: m.num("team_b_score")),
+                legs: []
+            ))
+        }
+        return out
     }
 }

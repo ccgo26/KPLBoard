@@ -74,9 +74,12 @@ body { min-height: 100vh; padding-bottom: 40px; }
 }
 .titles .sub { margin: 4px 0 0; font-size: 12.5px; color: var(--muted); }
 
+/* 手机端顶栏左侧的应用名（平板/桌面显示 brand 品牌区，此元素默认隐藏） */
+.app-name { display: none; font-size: 17px; font-weight: 800; letter-spacing: .3px; }
+
 .topright { display: flex; align-items: center; gap: 18px; }
 
-.statusline { display: flex; align-items: center; gap: 7px; font-size: 12.5px; color: var(--muted); }
+.statusline { display: flex; align-items: center; gap: 7px; font-size: 12px; color: var(--muted); }
 .dot {
   width: 9px; height: 9px; border-radius: 50%;
   background: var(--green);
@@ -87,9 +90,9 @@ body { min-height: 100vh; padding-bottom: 40px; }
 .dot.warn { background: var(--gold); box-shadow: 0 0 0 4px rgba(245, 196, 81, 0.16); }
 @keyframes pulse { 0%,100% { opacity: 1; } 50% { opacity: .35; } }
 
-.clock { text-align: right; }
-.clock .time { font-size: 20px; font-weight: 700; font-variant-numeric: tabular-nums; letter-spacing: 1px; }
-.clock .next { font-size: 11.5px; color: var(--muted); margin-top: 2px; font-variant-numeric: tabular-nums; }
+/* 时钟块：时间在上，连接状态行紧贴其下（原「下次刷新」倒计时已移除） */
+.clock { display: flex; flex-direction: column; align-items: flex-start; gap: 3px; }
+.clock .time { font-size: 20px; font-weight: 700; font-variant-numeric: tabular-nums; letter-spacing: 1px; line-height: 1.15; }
 
 .btn-refresh {
   display: flex; align-items: center; gap: 7px;
@@ -102,7 +105,8 @@ body { min-height: 100vh; padding-bottom: 40px; }
   transition: .18s;
 }
 .btn-refresh:hover { background: rgba(245, 196, 81, 0.2); transform: translateY(-1px); }
-.btn-refresh .ico { font-size: 15px; display: inline-block; }
+.btn-refresh .ico { font-size: 15px; display: inline-flex; align-items: center; }
+.btn-refresh .ico svg { width: 16px; height: 16px; display: block; }
 .btn-refresh.loading .ico { animation: spin .9s linear infinite; }
 @keyframes spin { to { transform: rotate(360deg); } }
 
@@ -177,6 +181,7 @@ body { min-height: 100vh; padding-bottom: 40px; }
   border: 1px solid var(--line);
   border-radius: 12px;
   padding: 12px 14px;
+  -webkit-backdrop-filter: blur(8px);
   backdrop-filter: blur(8px);
 }
 .stat .k { font-size: 11.5px; color: var(--muted); }
@@ -206,6 +211,7 @@ body { min-height: 100vh; padding-bottom: 40px; }
   border: 1px solid var(--line);
   border-radius: var(--radius);
   padding: 16px;
+  -webkit-backdrop-filter: blur(10px);
   backdrop-filter: blur(10px);
   position: relative;
   overflow: hidden;
@@ -307,6 +313,7 @@ body { min-height: 100vh; padding-bottom: 40px; }
   border: 1px solid var(--line);
   border-radius: var(--radius);
   padding: 16px;
+  -webkit-backdrop-filter: blur(10px);
   backdrop-filter: blur(10px);
 }
 
