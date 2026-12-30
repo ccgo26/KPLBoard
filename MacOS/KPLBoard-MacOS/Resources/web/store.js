@@ -39,9 +39,12 @@
 (function () {
   'use strict';
 
-  const SCHEMA = 2; // 缓存结构版本：改动数据结构时 +1，旧缓存自动失效
+  const SCHEMA = 3; // 缓存结构版本：改动数据结构时 +1，旧缓存自动失效
   // v2（1.4.0）：引入 KPL 官方统计通道（source=kpl）与 null 字段语义；
   // 旧缓存里 1201 是「Score 占位 + 空列表」，会遮蔽新数据 → 启动时整体丢弃。
+  // v3（1.5.0）：1.4.0（events.json 尚无 1214）时期按「无该赛季 → 回落到活跃赛季」
+  // 写下的 /api/board?event=1214 缓存里存的是 2026 春季赛的数据（昨天切赛季留下的脏缓存），
+  // 1.5.0 新增 1214 后会直接命中这份脏缓存、显示成 2026 的数据 → 结构版本 +1 强制丢弃。
   const DB_NAME = 'kpl-agent';
   const DB_STORE = 'api';
   const LS_PREFIX = `kpl.cache.v${SCHEMA}.`;

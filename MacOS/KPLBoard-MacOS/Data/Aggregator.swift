@@ -367,9 +367,13 @@ enum Aggregator {
         if ev?.grouped != true {
             var inner = rows
             sortRows(&inner)
+            // 注意：flat 模式（非年度总决赛）**不打** groupKey。
+            // groupKey 是年度总决赛「大师组 / 精英组」的分组标记，只有 grouped=true
+            // 的赛季才成立；此前 flat 也按队名套 kplGroups 名单，导致 2026 春季赛的
+            // 重庆狼队 / KSG / 成都AG 等 12 支队伍被误标「大师」「精英」徽章。
             inner = inner.map { r in
                 var c = r
-                c.groupKey = groupKeyOf(r.name)
+                c.groupKey = nil
                 return c
             }
             return [
@@ -424,6 +428,22 @@ enum Aggregator {
         let totalGames = finished.reduce(0) { $0 + $1.a.score + $1.b.score }
         let bo = matches.first(where: { $0.bo > 0 })?.bo ?? WanplusSource.inferBo(matches)
         let need = Int(ceil(Double(bo) / 2.0))
+        // 「打满」「零封」必须**逐场**按各自的 bo 判断：一个赛季里常规赛 BO5、季后赛 /
+        // 决赛 BO7 混排，用首场（或全局）bo 去套会让 BO7 打满 7 局的场次既不算「打满」
+        // （7 != 5）、零封门槛也被算小（BO7 需 4 局才算零封，按 3 局会多算）。
+        // 实测：2025S1 全局口径 dec=49 / 逐场=46；2026S3 全局 dec=15 / 逐场=20、swp 17/18。
+        let deciding = finished.filter { m in
+            let b = m.bo > 0 ? m.bo : bo
+            return m.a.score + m.b.score == b
+        }.count
+        let sweep = finished.filter { m in
+            let b = m.bo > 0 ? m.bo : bo
+            let n = Int(ceil(Double(b) / 2.0))
+            return min(m.a.score, m.b.score) == 0 && max(m.a.score, m.b.score) >= n
+        }.count
+        // 「打满BOx」标题用的 bo：若赛季内存在多种 bo，取出现最多的那种（常规赛主赛制）
+        let boCounts = Dictionary(grouping: matches.filter { $0.bo > 0 }, by: { $0.bo }).mapValues { $0.count }
+        let mainBo = boCounts.max { ($0.value, -$0.key) < ($1.value, -$1.key) }?.key ?? bo
         return [
             "totalMatches": matches.count,
             "finished": finished.count,
@@ -434,9 +454,10 @@ enum Aggregator {
             "totalGames": totalGames,
             // server.js: +(totalGames / finished.length).toFixed(2)
             "avgGames": finished.isEmpty ? 0 : (Double(totalGames) / Double(finished.count) * 100).rounded() / 100,
-            "bo": bo,
-            "decidingGames": finished.filter { $0.a.score + $0.b.score == bo }.count,
-            "sweep": finished.filter { min($0.a.score, $0.b.score) == 0 && max($0.a.score, $0.b.score) >= need }.count,
+            "bo": mainBo,
+            "boMixed": boCounts.count > 1,
+            "decidingGames": deciding,
+            "sweep": sweep,
         ]
     }
 

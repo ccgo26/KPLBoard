@@ -16,7 +16,7 @@
 |---|---|
 | Product / Target | `KPLBoard-MacOS` |
 | Bundle Identifier | `com.local.kplboard.macos`（可在 Xcode → Target → Signing & Capabilities 改） |
-| Version（`CFBundleShortVersionString`） | **1.5.0**（1.2.0 接入工具箱 / 版本公告；1.3.0 左侧导航统一为前端侧栏；1.3.1 两栏等高；1.4.0 接入 KPL 官方统计通道，补齐 2023+ 赛季梯度榜 / 选手榜；1.5.0 接入 2027KPL春季赛，同步 iOS 端 1.4.x 的稳定性修复与前端改动） |
+| Version（`CFBundleShortVersionString`） | **1.5.1**（1.2.0 接入工具箱 / 版本公告；1.3.0 左侧导航统一为前端侧栏；1.3.1 两栏等高；1.4.0 接入 KPL 官方统计通道，补齐 2023+ 赛季梯度榜 / 选手榜；1.5.0 接入 2027KPL春季赛，同步 iOS 端 1.4.x 的稳定性修复与前端改动；1.5.1 修正赛程合并 / 统计口径 / 旧缓存污染） |
 | Build（`CFBundleVersion`） | `1` |
 | 最低系统版本 | **macOS 13.0 Ventura**（`MACOSX_DEPLOYMENT_TARGET = 13.0`，`NavigationStack` 与 `WKWebView` 同代 API 的门槛） |
 | SDK / 平台 | `SDKROOT = macosx`，`SUPPORTED_PLATFORMS = macosx` |
@@ -84,7 +84,7 @@ KPLBoard-MacOS/
 | 项 | iPad 版 | macOS 版 | 原因 |
 |---|---|---|---|
 | SDK / 部署目标 | `SDKROOT = iphoneos`，`IPHONEOS_DEPLOYMENT_TARGET = 16.0` | `SDKROOT = macosx`，`MACOSX_DEPLOYMENT_TARGET = 13.0` | 平台切换；13.0 是 `NavigationStack` 的 macOS 门槛 |
-| 版本号 | `MARKETING_VERSION = 1.0.0` | **`MARKETING_VERSION = 1.5.0`** | 需求指定 |
+| 版本号 | `MARKETING_VERSION = 1.0.0` | **`MARKETING_VERSION = 1.5.1`** | 需求指定 |
 | Bundle ID | `com.local.kplboard.ipad` | `com.local.kplboard.macos` | 与 iPad 版共存，不冲突 |
 | 架构 | 写死 `ARCHS = arm64` | 去掉 `ARCHS`，走标准架构（arm64 + x86_64） | macOS 需同时支持 Apple 芯片与 Intel |
 | Info.plist | `LSRequiresIPhoneOS` / `UIDeviceFamily` / `UISupportedInterfaceOrientations` / `UIApplicationSceneManifest` / `UILaunchScreen` / `UIRequiredDeviceCapabilities` | 全部移除 | 这些键在 macOS 上无意义 |
@@ -393,3 +393,17 @@ macOS 版此前停留在 10 月中旬的快照，与 iOS 端拉开一批修复�
 | `img.js` | `PROXY_HOSTS` 加 `smhtv-pic.tga.qq.com`；保留 macOS 的完整 `xesc` / 失败列表 200 上限 |
 | `style.css` / `tools.css` / `shell.css` | 并入两端共有的样式改动（时钟块、SVG 刷新图标、悬浮缓存条、`.head-right/.head-refresh`）；剔除 iOS 专属的 `body.kpl-phone / kpl-pad / --sab` 规则 |
 | `index.html` / `tools.html` | 保留 macOS 适配层 `mac.css` 与注释；缓存版本号统一 `?v=20261230a`；页脚 78 项赛事；不含 iOS 专属 meta |
+
+### 8.4 1.5.1 修正（对截图数据异常的复核）
+
+1.5.0 发布后复核看板数字，发现 4 处数据不对，均已修正：
+
+| 现象（截图 / 复核） | 根因 | 修法 |
+|---|---|---|
+| 2027 春季赛（1214）显示成 **2026KPL春季赛** 的 131 场 / 546 局 / 4.17 | **旧版脏缓存**：1.4.0 的 `events.json` 里还没有 1214，`BoardStore.event(by: "1214")` 找不到就**静默回落到活跃赛季（1167）**，把 2026 的数据当成 1214 返回并被前端按 `event=1214` 写进 IndexedDB。1.5.0 新增 1214 后直接命中这份脏缓存 | ① `event(by:)` 显式传了 id 但查不到时返回 nil（不再张冠李戴），`board()` 报「无可用赛事」；② `store.js` 缓存 `SCHEMA` 2 → 3，升级即丢弃旧缓存 |
+| 2026 春季赛 131 场 / 546 局 / 4.17（应为 **136 / 573 / 4.21**） | 玩加归档缺 5 场（45+72 NO 块只解析出 45 场、卡位赛 4 场与决赛 1 场整段没解析出来），整季统一 `inferBo` 把 BO7 也写成 BO5 | ① archive 分支也走 `mergeSchedule`，用官方全季赛程补齐并逐场带回真实 `bo_total`；② `mergeSchedule` 匹配键改**按队名配对（不看主客）** —— 官方与玩加有 11 场主客方向相反，按有序键对不上；③ 玩加偶发把整场日期记错（成都AG vs KSG 官方 03-14、玩加 03-20 00:00），补录时按「队伍对」判重，避免多出 1 场（实测 136 → 137 → 修正后 136） |
+| 「打满BO5」48 / 零封 42 口径不对 | `buildSummary` 用首场 bo 当全局 bo：BO5/BO7 混排赛季里 BO7 打满 7 局的场次既不算「打满」、零封门槛也被算小（BO7 要 4 局才算零封，按 3 局会多算） | 「打满」「零封」**逐场**按各自 `bo_total` 计算；新增 `boMixed` 标记，混合赛制时前端标题显示「打满决胜局」而不是「打满BO5」。实测 2026 春：打满 48、零封 43（官方逐场口径）；2025S1 全局 49/逐场 46、2026S3 全局 15/20 |
+| 2026 春季赛战绩榜的 重庆狼队 / KSG 带「大师」「精英」徽章 | `flat` 模式也按 `kplGroups` 名单给 `groupKey` —— 那是**年度总决赛**分组概念，只有 `grouped=true` 的赛季才成立 | `flat` 模式 `groupKey` 一律置 nil，只有年度总决赛才显示分组徽章 |
+
+另外：`BoardStore` 的赛季磁盘缓存加了格式版本（`"v": 2`），旧缓存（缺 v 字段）启动即忽略并按新逻辑重抓一次 ——
+否则归档赛事 TTL 一年，修好的数据永远刷不出来。`KPL_EVENTS_FILE` 环境变量现在也对 BoardStore 生效（便于命令行验证）。

@@ -5,6 +5,9 @@ import Foundation
 actor BoardStore {
     static let shared = BoardStore()
 
+    /// 赛季磁盘缓存格式版本（见 primeCache 的说明）。改动赛程数据结构 / 合并逻辑时 +1。
+    private static let cacheVersion = 2
+
     struct Record {
         var matches: [KBMatch] = []
         var updatedAt: TimeInterval = 0
@@ -52,8 +55,19 @@ actor BoardStore {
 
     var allEvents: [KBEvent] { events }
 
+    /// 按 id 取赛事。
+    ///
+    /// ⚠️ 只有 id 为空（未指定）时才回落到「进行中 / 首个」赛事；
+    /// 显式传了 id 但列表里没有时必须返回 nil —— 早期版本这里无脑回落，
+    /// 于是 1.4.0（events.json 还没有 1214）在前端请求 `/api/board?event=1214`
+    /// 时把 **2026 春季赛** 的数据当成 1214 返回，还被前端按 1214 的键写进了
+    /// IndexedDB 缓存；1.5.0 新增 1214 后直接命中这份脏缓存，看板显示的 1214
+    /// 其实是 2026 的 131 场数据。返回 nil 后 board() 会给出「无可用赛事」，
+    /// 不会再张冠李戴。
     func event(by id: String?) -> KBEvent? {
-        if let id, let hit = events.first(where: { $0.id == id }) { return hit }
+        if let id, !id.isEmpty {
+            return events.first(where: { $0.id == id })
+        }
         return events.first(where: { $0.isActive() }) ?? events.first
     }
 
@@ -76,6 +90,11 @@ actor BoardStore {
             guard let data = try? Data(contentsOf: f),
                   let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
                   let arr = obj["matches"] as? [[String: Any]], !arr.isEmpty else { continue }
+            // 缓存格式版本：v2（1.5.0）起带 "v": 2。旧缓存没有该字段，丢掉的不仅是格式——
+            // 老版本把玩加归档缺场的赛程（2026 春 131 / 官方 136）、整季统一推断的 BO
+            // （BO7 也写成 5）与误标的「大师/精英」分组都固化在盘里了，归档赛事 TTL 一年
+            // 不会再刷。版本不符就跳过，下次打开该赛季时按新逻辑重抓一次。
+            if (obj["v"] as? NSNumber)?.intValue != Self.cacheVersion { continue }
             store[ev.id] = Record(matches: decodeMatches(arr),
                                   updatedAt: (obj["updatedAt"] as? NSNumber)?.doubleValue ?? 0)
             n += 1
@@ -85,7 +104,8 @@ actor BoardStore {
 
     private func saveCache(_ id: String, _ rec: Record) {
         guard let dir = cacheDir else { return }
-        let obj: [String: Any] = ["matches": rec.matches.map { $0.dict }, "updatedAt": rec.updatedAt]
+        let obj: [String: Any] = ["v": Self.cacheVersion,
+                                  "matches": rec.matches.map { $0.dict }, "updatedAt": rec.updatedAt]
         guard let data = try? JSONSerialization.data(withJSONObject: obj) else { return }
         // .atomic：iPad 多窗口 + 轮询下同一赛季文件可能被并发写入，
         // 非原子写入交错会产出损坏 JSON（下次 primeCache 静默解析失败）
@@ -136,6 +156,14 @@ actor BoardStore {
                 matches = try await WanplusSource.fetchArchiveEvent(ev)
                 let bo = WanplusSource.inferBo(matches)
                 for i in matches.indices { matches[i].bo = bo }
+                // 玩加归档同样会漏场（实测 2026 春 131 / 官方 136、2025 春 134 / 136），
+                // 且 bo 是整季统一推断（会把 BO7 也写成 BO5）。用官方全季赛程补齐并
+                // 逐场给出真实 bo_total —— 与 live 分支同一套 mergeSchedule。
+                if let sid = KPLStatsSource.seasonId(of: ev.id),
+                   let official = try? await KPLOfficialSource.fetchSeasonSchedule(seasonId: sid),
+                   !official.isEmpty {
+                    matches = Self.mergeSchedule(official: official, wanplus: matches)
+                }
             } else {
                 matches = try await WanplusSource.fetchLiveEvent(ev)
                 // 玩加 live 通道只返回「当周」场次（开赛首周仅 3 场），整季赛程缺失。
@@ -170,37 +198,89 @@ actor BoardStore {
 
     /// 官方整季赛程 + 玩加 live 场次 → 合并后的赛程。
     private static func mergeSchedule(official: [[String: Any]], wanplus: [KBMatch]) -> [KBMatch] {
+        /// 场次匹配键：**日期 + 两支队伍（不看主客顺序）**。
+        ///
+        /// ⚠️ 不能带主客方向：同一场比赛官方与玩加的 A/B 两侧可能互换
+        ///（实测 2026 春季赛：官方「佛山DRG vs KSG」玩加「KSG vs 佛山DRG」、
+        /// 官方「成都AG超玩会 vs 重庆狼队」玩加「重庆狼队 vs 成都AG超玩会」），
+        /// 只按有序键匹配会让 11 场对不上 → 合并后变成 137 场（重复计数）。
+        /// 另外玩加偶尔给 00:00 的占位时间（实测 03-20 00:00 对 03-19 20:00），
+        /// 同一天内的匹配不以时间为准。
+        func matchKey(_ date: String, _ a: String, _ b: String) -> String {
+            let na = normName(a), nb = normName(b)
+            return "\(date)|\(na <= nb ? na : nb)|\(na <= nb ? nb : na)"
+        }
         var wpIndex: [String: KBMatch] = [:]
         for m in wanplus {
-            let key = "\(m.date)|\(normName(m.a.name))|\(normName(m.b.name))"
-            let rev = "\(m.date)|\(normName(m.b.name))|\(normName(m.a.name))"
-            wpIndex[key] = m
-            if wpIndex[rev] == nil { wpIndex[rev] = m }
+            let k = matchKey(m.date, m.a.name, m.b.name)
+            if wpIndex[k] == nil { wpIndex[k] = m }
         }
         var out = KPLOfficialSource.matches(fromSeason: official)
         var used = Set<String>()
         for i in out.indices {
             let m = out[i]
-            let key = "\(m.date)|\(normName(m.a.name))|\(normName(m.b.name))"
-            guard let wp = wpIndex[key] else { continue }
+            let k = matchKey(m.date, m.a.name, m.b.name)
+            guard let wp = wpIndex[k] else { continue }
             used.insert(wp.id)
             var merged = m
-            merged.legs = wp.legs
+            // 玩加与官方的主客方向可能相反：按队伍名对齐后再搬逐小局
+            let swapped = normName(wp.a.name) != normName(m.a.name)
+            var legs = wp.legs
+            if swapped {
+                legs = legs.map { v -> String? in
+                    guard let v else { return nil }
+                    return v == "A" ? "B" : "A"
+                }
+            }
+            merged.legs = legs
             merged.hasVideo = wp.hasVideo
             merged.liveFlag = wp.liveFlag || m.liveFlag
             if wp.over { merged.over = true }
             if m.over || m.liveFlag {
-                merged.a.score = m.a.score
-                merged.b.score = m.b.score
+                // 官方大比分为准；若官方仍 0:0 而玩加有结果（官方偶发滞后）则取玩加
+                if m.a.score + m.b.score == 0 && wp.a.score + wp.b.score > 0 && !m.liveFlag {
+                    merged.a.score = swapped ? wp.b.score : wp.a.score
+                    merged.b.score = swapped ? wp.a.score : wp.b.score
+                }
             } else {
-                merged.a.score = wp.a.score
-                merged.b.score = wp.b.score
+                merged.a.score = swapped ? wp.b.score : wp.a.score
+                merged.b.score = swapped ? wp.a.score : wp.b.score
             }
             if merged.stage.isEmpty { merged.stage = wp.stage }
             out[i] = merged
         }
-        for wp in wanplus where !used.contains(wp.id) { out.append(wp) }
+        // 官方没收录、玩加才有的场次才补进来。
+        // 判重按「两支队伍」看不看日期：玩加偶发把整场日期记错（实测 2026 春
+        // 成都AG vs KSG 官方 03-14 20:00，玩加 03-20 00:00，同一比分 1:3），
+        // 按「日期 + 队伍」判重会把同一场当两场、总数多 1。官方整季齐全，
+        // 凡队伍对在官方出现过的都不再追加。
+        var officialPairs = Set(out.map { pairKey($0.a.name, $0.b.name) })
+        for wp in wanplus where !used.contains(wp.id) {
+            let pk = pairKey(wp.a.name, wp.b.name)
+            if officialPairs.contains(pk) { continue }
+            out.append(wp)
+            officialPairs.insert(pk)
+        }
         return out
+    }
+
+    /// 只看两支队伍（不看主客顺序）的配对键
+    private static func pairKey(_ a: String, _ b: String) -> String {
+        let na = normName(a), nb = normName(b)
+        return na <= nb ? "\(na)|\(nb)" : "\(nb)|\(na)"
+    }
+
+    /// yyyyMMdd 日期键加减天数（北京时间；非法输入原样返回）
+    private static func shiftDay(_ key: String, _ delta: Int) -> String {
+        guard key.count == 8, let y = Int(key.prefix(4)),
+              let m = Int(key.dropFirst(4).prefix(2)), let d = Int(key.suffix(2)) else { return key }
+        var comp = DateComponents()
+        comp.timeZone = KPLTime.tz
+        comp.year = y; comp.month = m; comp.day = d
+        guard let date = KPLTime.bjCalendar.date(from: comp),
+              let shifted = KPLTime.bjCalendar.date(byAdding: .day, value: delta, to: date) else { return key }
+        let c = KPLTime.bjCalendar.dateComponents([.year, .month, .day], from: shifted)
+        return String(format: "%04d%02d%02d", c.year ?? y, c.month ?? m, c.day ?? d)
     }
 
     // MARK: - 实时通道

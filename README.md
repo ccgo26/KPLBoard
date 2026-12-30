@@ -64,7 +64,7 @@ KPLBoard 把「看比赛」需要的所有信息收进一个 App：
 | 最低系统 | iOS / iPadOS 16.0 | macOS 13.0 Ventura | HarmonyOS API 26 |
 | 工程文件 | `KPLBoard-iOS.xcodeproj` | `KPLBoard-MacOS.xcodeproj` | DevEco Studio 工程（`hvigorfile.ts`） |
 | 应用标识 | `com.local.kplboard` | `com.local.kplboard.macos` | `com.ccgo.kplboard` |
-| 当前版本 | 1.3.1 | 1.5.0 | 1.0.0 |
+| 当前版本 | 1.3.1 | 1.5.1 | 1.0.0 |
 | 设备形态 | iPhone 单列 / iPad 侧栏 + 双栏 | 桌面窗口 + 工具栏 | 手机底部页签 / 平板左右分栏 |
 | 构建 | Xcode 直接 Run，或 `./package-ipa.sh` | Xcode 直接 Run，或 `./build-dmg.sh` | `bash build-hap.sh`（无需打开 IDE） |
 | 第三方依赖 | 无 | 无 | 无 |
@@ -197,7 +197,7 @@ DEVECOROOT="/Applications/DevEco-Studio.app/Contents" bash build-hap.sh
 | 端 | 版本 | 说明 |
 |---|---|---|
 | HarmonyOS | 1.0.0 | 从 WebView 壳重写为纯 ArkTS 原生渲染，删除包内 48 MB 网页 |
-| macOS | 1.5.0 | 接入 2027KPL春季赛（整季 45 场，官方赛程 + 玩加逐小局合并）；同步 iOS 端数据层与前端修复；首屏加载 5.8s → 0.6s |
+| macOS | 1.5.1 | 接入 2027KPL春季赛（整季 45 场，官方赛程 + 玩加逐小局合并）；修正赛程合并重复 / 统计口径 / 旧缓存污染；首屏加载 5.8s → 0.6s |
 | iOS / iPadOS | 1.3.1 | 一套代码适配 iPhone 12 Pro Max 与 iPad Pro 11″（M2）；同步 2027KPL春季赛赛程合并 |
 
 各端的详细变更与踩坑记录写在各自的 `README.md` / `PACKAGING.md` 里。

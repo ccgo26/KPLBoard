@@ -248,7 +248,7 @@ function renderStats(s) {
     { k: '待开赛', v: s.upcoming, cls: '' },
     { k: '总小局数', v: s.totalGames, cls: '' },
     { k: '场均小局', v: s.avgGames, cls: 'gold' },
-    { k: `打满BO${s.bo || 5}`, v: s.decidingGames, cls: '' },
+    { k: s.boMixed ? '打满决胜局' : `打满BO${s.bo || 5}`, v: s.decidingGames, cls: '' },
     { k: '零封场次', v: s.sweep, cls: '' },
   ];
   $('#stats').innerHTML = items
